@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build & packaged app outputs
+dist/
+build-mac/
+backups/
+
+# macOS & editor artifacts
+.DS_Store
+*.log
+
+# Environment & local secrets
+.env
+.env.*
