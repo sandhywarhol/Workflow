@@ -1,20 +1,53 @@
 import { KeyboardEvent, ReactNode, createContext, useCallback, useContext, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Direction } from './types';
-import { uid, useT } from './store';
+import { uid, useStore, useT, useWorkspace } from './store';
+import { CompanyLogo } from './components/CompanyLogo';
 import { AiFieldContextKey } from './ai/prompts';
 import { ImproveWithAiButton } from './ai/AiAssistant';
 
 export const cx = (...a: (string | false | undefined | null)[]) => a.filter(Boolean).join(' ');
 
-export function PageHeader({ title, desc, actions }: { title: string; desc?: string; actions?: ReactNode }) {
+export function PageHeader({
+  title,
+  desc,
+  actions,
+  companyIdOverride,
+  hideCompanyLogo,
+}: {
+  title: string;
+  desc?: string;
+  actions?: ReactNode;
+  companyIdOverride?: string;
+  hideCompanyLogo?: boolean;
+}) {
+  const ws = useWorkspace();
+  const { state } = useStore();
+  const resolvedCompany = companyIdOverride
+    ? (state.companies || []).find((c) => c.id === companyIdOverride)
+    : ws.activeCompany;
+  const showLogo = !hideCompanyLogo && Boolean(resolvedCompany);
+
   return (
     <>
-      <div className="crumb">CREATIVE WORKFLOW / {title.toUpperCase()}</div>
+      <div className="crumb">
+        CREATIVE WORKFLOW{resolvedCompany ? ` / ${resolvedCompany.name.toUpperCase()}` : ''} / {title.toUpperCase()}
+      </div>
       <div className="page-header">
-        <div>
-          <h1>{title}</h1>
-          {desc && <p>{desc}</p>}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          {showLogo && resolvedCompany && (
+            <CompanyLogo
+              companyId={resolvedCompany.id}
+              companyName={resolvedCompany.name}
+              logoUpdatedAt={resolvedCompany.logo?.updatedAt}
+              size="md"
+              variant="square"
+            />
+          )}
+          <div style={{ minWidth: 0 }}>
+            <h1>{title}</h1>
+            {desc && <p>{desc}</p>}
+          </div>
         </div>
         {actions && <div className="row gap">{actions}</div>}
       </div>

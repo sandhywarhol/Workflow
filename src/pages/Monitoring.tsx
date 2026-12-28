@@ -839,7 +839,8 @@ export function BudgetTracking({ p, ro }: { p: Project; ro: boolean }) {
       {b.status === 'over' && <Alerts errors={[tr('Spending exceeds the Approved Budget. You can still record expenses.', 'Pengeluaran melebihi Approved Budget. Anda tetap dapat mencatat pengeluaran.')]} />}
       {b.status === 'warning' && <Alerts tone="mustard" errors={[tr('Budget usage has reached the 80% warning threshold.', 'Penggunaan anggaran mencapai ambang peringatan 80%.')]} />}
       <Card title={tr('Budget by Category', 'Anggaran per Kategori')}>
-        <table className="table">
+        <div className="table-wrap">
+          <table className="table">
           <thead>
             <tr>
               <th>{tr('Category', 'Kategori')}</th>
@@ -857,8 +858,9 @@ export function BudgetTracking({ p, ro }: { p: Project; ro: boolean }) {
                 </td>
               </tr>
             ))}
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+        </div>
       </Card>
       <Card title={tr('Recorded Expenses', 'Pengeluaran Tercatat')}>
         {p.expenses.length ? (

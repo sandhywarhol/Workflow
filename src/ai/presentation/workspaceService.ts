@@ -28,6 +28,7 @@ export function createPresentationWorkspace(input: {
   audience?: string;
   instructions?: string;
   language?: 'id' | 'en';
+  companyId?: string;
   sessionId?: string;
   includeCompanyKnowledge?: boolean;
   selectedCompanyId?: string;
@@ -36,8 +37,10 @@ export function createPresentationWorkspace(input: {
   includeProfessionalKnowledge?: boolean;
 }): PresentationWorkspace {
   const now = new Date().toISOString();
+  const ownerCompanyId = input.companyId ?? input.selectedCompanyId;
   return {
     presentationId: makeId('pres-ws'),
+    companyId: ownerCompanyId,
     sessionId: input.sessionId,
     title: (input.title || '').trim(),
     objective: (input.objective || '').trim(),
@@ -46,7 +49,7 @@ export function createPresentationWorkspace(input: {
     language: input.language === 'en' ? 'en' : 'id',
     documents: [],
     includeCompanyKnowledge: Boolean(input.includeCompanyKnowledge),
-    selectedCompanyId: input.selectedCompanyId,
+    selectedCompanyId: ownerCompanyId,
     selectedCompanySourceIds: input.selectedCompanySourceIds || [],
     selectedProjectId: input.selectedProjectId,
     includeProfessionalKnowledge: input.includeProfessionalKnowledge !== false,
@@ -54,6 +57,23 @@ export function createPresentationWorkspace(input: {
     updatedAt: now,
     latestRevision: 0,
   };
+}
+
+/**
+ * Strictly scopes Presentation Workspaces to the active company so switching companies
+ * never exposes or reopens another company's presentation workspace.
+ */
+export function filterWorkspacesByCompany(
+  workspaces: readonly PresentationWorkspace[] | undefined,
+  activeCompanyId?: string,
+): PresentationWorkspace[] {
+  const list = workspaces ? [...workspaces] : [];
+  const cid = typeof activeCompanyId === 'string' ? activeCompanyId.trim() : '';
+  if (!cid) return list;
+  return list.filter((w) => {
+    const owner = (w.companyId || w.selectedCompanyId || '').trim();
+    return owner === cid;
+  });
 }
 
 export function upsertPresentationWorkspace(

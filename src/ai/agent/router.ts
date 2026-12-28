@@ -15,7 +15,7 @@ export interface RouteDecision {
 }
 
 const DEEP_KEYWORDS =
-  /\b(strategi|strategy|branding|positioning|marketing|campaign|kampanye|analisis|analysis|swot|stp|funnel|evaluasi|evaluation|peluncuran|launch|content strategy|visual marketing)\b/i;
+  /\b(strategi|strategy|branding|positioning|marketing|campaign|kampanye|analisis|analysis|swot|stp|funnel|evaluasi|evaluation|peluncuran|launch|content strategy|visual marketing|rencana|plan|roadmap|eksekusi|execution|90[\s-]*(?:day|hari)|departemen|department)\b/i;
 
 export function classifyTaskComplexity(
   intent: 'create_project' | 'update_project' | 'analyze_or_chat',
@@ -55,7 +55,7 @@ export function routeModelTask(
       mode: 'fast',
       model: fastModel,
       numCtx: 32768,
-      numPredict: complexity === 'fast_text' ? 1024 : 2048,
+      numPredict: complexity === 'fast_text' ? 2560 : 3072,
       think: false,
       temperature: 0.2,
     };
@@ -66,7 +66,7 @@ export function routeModelTask(
     mode: 'deep',
     model: deepModel,
     numCtx: 32768,
-    numPredict: complexity === 'full_draft' ? 4096 : 3072,
+    numPredict: complexity === 'full_draft' ? 6144 : 5120,
     think: userMode === 'deep' && complexity === 'deep_strategy',
     temperature: complexity === 'full_draft' ? 0.2 : 0.3,
   };

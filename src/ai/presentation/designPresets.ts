@@ -353,6 +353,7 @@ export function resolveActiveDesignPreset(params: {
         bodyFont: refSpec.typography.bodyFont || effective.typography.bodyFont,
       },
       defaultCoverArchetype: refSpec.defaultCoverArchetype || effective.defaultCoverArchetype,
+      referenceProfile: params.designReference.profile || refSpec.referenceProfile || effective.referenceProfile,
     };
     precedenceNote = `Design Reference "${params.designReference.fileName}" overrides palette & typography over ${precedenceNote}`;
   }

@@ -220,6 +220,9 @@ export function CreateStoryboard() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [projectId, setProjectId] = useState(initialProjectId);
+  const [deliverableId, setDeliverableId] = useState('');
+  const selectedNewProject = ws.projects.find((p) => p.id === projectId);
+  const newProjDeliverables = selectedNewProject?.proposal?.deliverables || [];
   const [errors, setErrors] = useState<string[]>([]);
 
   const submit = () => {
@@ -235,6 +238,10 @@ export function CreateStoryboard() {
       description: description.trim(),
       companyId: ws.activeCompanyId || undefined,
       projectId: projectId || undefined,
+      deliverableId:
+        projectId && deliverableId && newProjDeliverables.some((d) => d.id === deliverableId)
+          ? deliverableId
+          : undefined,
       createdBy: 'Gressandhy',
       createdAt: now,
       updatedAt: now,
@@ -283,11 +290,30 @@ export function CreateStoryboard() {
           >
             <Select
               value={projectId}
-              onChange={setProjectId}
+              onChange={(v) => {
+                setProjectId(v);
+                setDeliverableId('');
+              }}
               placeholder={tr('— None (Standalone Storyboard) —', '— Tidak ada (Storyboard Mandiri) —')}
               options={ws.projects.map((p) => ({ value: p.id, label: `${p.name} (${p.department})` }))}
             />
           </Field>
+          {projectId && (
+            <Field
+              label={tr('Linked Deliverable (optional)', 'Deliverable Terkait (opsional)')}
+              hint={tr('Connect this storyboard to a specific deliverable in the selected project.', 'Hubungkan storyboard ini ke deliverable spesifik pada proyek terpilih.')}
+            >
+              <Select
+                value={deliverableId}
+                onChange={setDeliverableId}
+                placeholder={tr('— None (Project-level Storyboard) —', '— Tidak ada (Storyboard Tingkat Proyek) —')}
+                options={newProjDeliverables.map((d) => ({
+                  value: d.id,
+                  label: `${d.name} (${d.quantity}× ${d.format}${d.channel ? ` · ${d.channel}` : ''})`,
+                }))}
+              />
+            </Field>
+          )}
           <Alerts errors={errors} />
           <div className="row gap">
             <button type="button" className="btn" onClick={submit}>
@@ -460,11 +486,79 @@ export function StoryboardEditor() {
               <Field label={tr('Related Project (optional)', 'Proyek Terkait (opsional)')}>
                 <Select
                   value={sb.projectId || ''}
-                  onChange={(v) => patchSb((s) => void (s.projectId = v || undefined))}
+                  onChange={(v) =>
+                    patchSb((s) => {
+                      const nextPid = v || undefined;
+                      s.projectId = nextPid;
+                      // Prevent cross-project deliverable reference when switching or clearing project
+                      if (!nextPid) {
+                        delete s.deliverableId;
+                      } else if (s.deliverableId) {
+                        const targetProj = ws.projects.find((p) => p.id === nextPid);
+                        const stillValid = (targetProj?.proposal?.deliverables || []).some(
+                          (d) => d.id === s.deliverableId,
+                        );
+                        if (!stillValid) delete s.deliverableId;
+                      }
+                    })
+                  }
                   placeholder={tr('— None (Standalone) —', '— Tidak ada (Mandiri) —')}
                   options={ws.projects.map((p) => ({ value: p.id, label: `${p.name} (${p.department})` }))}
                 />
               </Field>
+              {relatedProject && (
+                <Field
+                  label={tr('Linked Deliverable (optional)', 'Deliverable Terkait (opsional)')}
+                  hint={
+                    sb.deliverableId &&
+                    !(relatedProject.proposal?.deliverables || []).some((d) => d.id === sb.deliverableId)
+                      ? tr(
+                          'Previously linked deliverable no longer exists — select a valid deliverable or clear the link.',
+                          'Deliverable yang sebelumnya tertaut sudah tidak ada — pilih deliverable valid atau hapus tautan.',
+                        )
+                      : tr(
+                          'Only deliverables from this project can be linked. Multiple storyboards may link to the same deliverable.',
+                          'Hanya deliverable dari proyek ini yang dapat ditautkan. Beberapa storyboard boleh menaut ke deliverable yang sama.',
+                        )
+                  }
+                  className="span2"
+                >
+                  <div className="row gap" style={{ alignItems: 'center' }} data-testid="storyboard-deliverable-selector">
+                    <div style={{ flex: 1 }}>
+                      <Select
+                        value={
+                          (relatedProject.proposal?.deliverables || []).some((d) => d.id === sb.deliverableId)
+                            ? sb.deliverableId || ''
+                            : ''
+                        }
+                        onChange={(v) =>
+                          patchSb((s) => {
+                            if (!v) delete s.deliverableId;
+                            else if ((relatedProject.proposal?.deliverables || []).some((d) => d.id === v)) {
+                              s.deliverableId = v;
+                            }
+                          })
+                        }
+                        placeholder={tr('— None (Project-level Storyboard) —', '— Tidak ada (Storyboard Tingkat Proyek) —')}
+                        options={(relatedProject.proposal?.deliverables || []).map((d) => ({
+                          value: d.id,
+                          label: `${d.name} (${d.quantity}× ${d.format}${d.channel ? ` · ${d.channel}` : ''})`,
+                        }))}
+                      />
+                    </div>
+                    {sb.deliverableId && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        data-testid="storyboard-clear-deliverable"
+                        onClick={() => patchSb((s) => { delete s.deliverableId; })}
+                      >
+                        {tr('Remove Link', 'Hapus Tautan')}
+                      </button>
+                    )}
+                  </div>
+                </Field>
+              )}
               <Field label={tr('Description / Brief (optional)', 'Deskripsi / Brief (opsional)')} className="span2">
                 <TextArea rows={2} value={sb.description} onChange={(v) => patchSb((s) => void (s.description = v))} />
               </Field>

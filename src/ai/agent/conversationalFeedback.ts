@@ -384,8 +384,8 @@ export function buildCompletionFeedback(args: {
   }
 
   // 2. Clarification needed (either ambiguous user input or BatchClarification critical items)
-  const hasCriticalClarification =
-    Boolean(assistantMessage.batchClarification?.critical?.length) || parsed.isAmbiguous;
+  const criticalBatchItems = assistantMessage.batchClarification?.critical || [];
+  const hasCriticalClarification = criticalBatchItems.length > 0 || parsed.isAmbiguous;
   const changes: string[] = [];
 
   if (parsed.understandingItems.length > 0 && projectMutated) {
@@ -416,6 +416,30 @@ export function buildCompletionFeedback(args: {
     };
   }
 
+  // Never mark a draft with unresolved critical missing information as fully completed
+  if (hasCriticalClarification && projectMutated) {
+    const topCriticalQuestions = criticalBatchItems
+      .slice(0, 3)
+      .map((q) => q.question)
+      .filter(Boolean)
+      .join(' ');
+    return {
+      phase: 'needs_clarification',
+      isCorrection: parsed.isCorrection,
+      understandingHeading: isId
+        ? 'Draft proposal tersimpan — klarifikasi penting diperlukan sebelum finalisasi.'
+        : 'Proposal draft saved — essential clarification is required before completion.',
+      understandingItems: parsed.understandingItems.length ? parsed.understandingItems : undefined,
+      actionPreview: parsed.actionPreview.length ? parsed.actionPreview : undefined,
+      clarificationQuestion: parsed.clarificationQuestion || topCriticalQuestions || undefined,
+      completionChanges: changes.length ? changes : undefined,
+      completionNote: isId
+        ? 'Draft tersimpan di Planning/Proposal, tetapi belum selesai sampai informasi penting yang kurang dikonfirmasi.'
+        : 'Draft is saved in Planning/Proposal, but remains incomplete until missing essential information is confirmed.',
+      persistedDataChanged: true,
+    };
+  }
+
   const completionHeading = assistantMessage.presentation
     ? isId
       ? 'Selesai. Presentasi PowerPoint siap dibuka.'
@@ -441,7 +465,7 @@ export function buildCompletionFeedback(args: {
         : 'This is an advisory analysis — no project data was modified.';
 
   return {
-    phase: hasCriticalClarification && !projectMutated ? 'needs_clarification' : 'completed',
+    phase: hasCriticalClarification ? 'needs_clarification' : 'completed',
     isCorrection: parsed.isCorrection,
     understandingHeading: parsed.hasMaterialUnderstanding ? parsed.understandingHeading : undefined,
     understandingItems: parsed.understandingItems.length ? parsed.understandingItems : undefined,

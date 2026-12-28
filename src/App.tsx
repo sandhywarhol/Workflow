@@ -16,6 +16,12 @@ import { AiSettingsModal } from './ai/AiSettingsModal';
 import { DocumentBrandingModal } from './DocumentBrandingModal';
 import { resolveAiSettings } from './ai/service';
 import { projectHome } from './Shell';
+import { CompanyLogo } from './components/CompanyLogo';
+import {
+  commitRestoredCompanyLogos,
+  exportCompanyLogosForBackup,
+  validateBackupLogosForRestore,
+} from './companyLogos';
 import { healthOf, isApproved } from './calc';
 import { collectDailyAlerts, runDailyNotificationCheck, sendNativeNotification } from './notifications';
 import {
@@ -197,8 +203,19 @@ export default function App() {
     toast(tr('Background updated', 'Background diperbarui'));
   };
 
-  const backup = () => {
-    const blob = new Blob([JSON.stringify(state)], { type: 'application/json' });
+  const backup = async () => {
+    const companyIds = (state.companies || []).map((c) => c.id);
+    let companyLogos: Record<string, unknown> | undefined;
+    try {
+      const exported = await exportCompanyLogosForBackup(companyIds);
+      if (Object.keys(exported).length > 0) {
+        companyLogos = exported;
+      }
+    } catch (err) {
+      console.warn('[Backup] Failed to encode company logos:', err);
+    }
+    const payload = companyLogos ? { ...state, companyLogos } : state;
+    const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `creative-workflow-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -208,10 +225,43 @@ export default function App() {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
-      const data = JSON.parse(await f.text());
-      if (!Array.isArray(data.projects)) throw new Error('bad');
+      const raw = JSON.parse(await f.text());
+      if (!raw || !Array.isArray(raw.projects)) throw new Error('bad');
+      const restoredCompanies = Array.isArray(raw.companies) ? raw.companies : [];
+      const logoValidation = await validateBackupLogosForRestore(raw.companyLogos, restoredCompanies);
+      if (!logoValidation.ok) {
+        toast(
+          tr(
+            `Backup rejected — invalid company logo data: ${logoValidation.errors[0]}`,
+            `Restore dibatalkan — data logo perusahaan tidak valid: ${logoValidation.errors[0]}`,
+          ),
+          'terra',
+        );
+        return;
+      }
       if (confirm(tr('Replace all current data with this backup?', 'Ganti semua data saat ini dengan backup ini?'))) {
-        replace(data);
+        const committed = await commitRestoredCompanyLogos(logoValidation.records);
+        if (!committed.ok) {
+          toast(
+            tr(
+              `Restore cancelled — failed to import company logos: ${committed.message}`,
+              `Restore dibatalkan — gagal mengimpor logo perusahaan: ${committed.message}`,
+            ),
+            'terra',
+          );
+          return;
+        }
+        const { companyLogos: _omitLogos, ...cleanState } = raw;
+        if (Array.isArray(cleanState.companies)) {
+          cleanState.companies = cleanState.companies.map((c: { id: string; logo?: unknown }) => {
+            const restoredMeta = logoValidation.metaByCompanyId[c.id];
+            if (restoredMeta) return { ...c, logo: restoredMeta };
+            const copy = { ...c };
+            delete copy.logo;
+            return copy;
+          });
+        }
+        replace(cleanState);
         toast(tr('Backup restored', 'Backup dipulihkan'));
       }
     } catch {
@@ -250,12 +300,6 @@ export default function App() {
           )}
           {ws.companies.map((c) => {
             const cnt = state.projects.filter((p) => p.companyId === c.id).length;
-            const initials = c.name
-              .trim()
-              .split(/\s+/)
-              .slice(0, 2)
-              .map((w) => w[0]?.toUpperCase() || '')
-              .join('') || c.name.slice(0, 2).toUpperCase();
             return (
               <button
                 key={c.id}
@@ -264,8 +308,16 @@ export default function App() {
                 title={`${c.name} (${cnt} ${tr('projects', 'proyek')})`}
                 aria-label={c.name}
                 onClick={() => ws.setActiveCompany(c.id)}
+                style={c.logo?.hasLogo ? { padding: 0 } : undefined}
               >
-                {initials}
+                <CompanyLogo
+                  companyId={c.id}
+                  companyName={c.name}
+                  logoUpdatedAt={c.logo?.updatedAt}
+                  size="sm"
+                  variant="square"
+                  onDarkSurface
+                />
               </button>
             );
           })}
@@ -618,7 +670,17 @@ export default function App() {
                 }}
                 title={tr('Switch company workspace', 'Ganti workspace perusahaan')}
               >
-                <span className="ws-dot" />
+                {ws.activeCompany ? (
+                  <CompanyLogo
+                    companyId={ws.activeCompany.id}
+                    companyName={ws.activeCompany.name}
+                    logoUpdatedAt={ws.activeCompany.logo?.updatedAt}
+                    size="xs"
+                    variant="square"
+                  />
+                ) : (
+                  <span className="ws-dot" />
+                )}
                 <span className="ws-name">
                   {ws.activeCompany ? ws.activeCompany.name : tr('All Companies', 'Semua Perusahaan')}
                 </span>
@@ -756,7 +818,16 @@ export default function App() {
                             setWsOpen(false);
                           }}
                         >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, overflow: 'hidden' }}>
+                            <CompanyLogo
+                              companyId={c.id}
+                              companyName={c.name}
+                              logoUpdatedAt={c.logo?.updatedAt}
+                              size="xs"
+                              variant="square"
+                            />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                          </span>
                           <span className="count">{cnt}</span>
                         </button>
                         <button
@@ -776,9 +847,16 @@ export default function App() {
                           className="ws-del"
                           title={tr('Remove company', 'Hapus perusahaan')}
                           onClick={() => {
-                            if (confirm(tr(`Remove "${c.name}"? Its projects will remain accessible under All Companies.`, `Hapus "${c.name}"? Proyeknya tetap aman di Semua Perusahaan.`))) {
+                            if (
+                              confirm(
+                                tr(
+                                  `Delete "${c.name}" and ALL its associated data (projects, storyboards, chats, Company Knowledge, ARAHKAN sessions, and presentations)? This cannot be undone.`,
+                                  `Hapus "${c.name}" beserta SELURUH data terkait (proyek, storyboard, riwayat chat, Company Knowledge, sesi ARAHKAN, dan presentasi)? Tindakan ini tidak bisa dibatalkan.`,
+                                ),
+                              )
+                            ) {
                               ws.deleteCompany(c.id);
-                              toast(tr('Company removed', 'Perusahaan dihapus'));
+                              toast(tr('Company and all associated data deleted', 'Perusahaan beserta seluruh datanya dihapus'));
                             }
                           }}
                         >
@@ -789,6 +867,45 @@ export default function App() {
                   })}
 
                   <div className="ws-sep" />
+
+                  {ws.companies.length > 0 && (
+                    <button
+                      type="button"
+                      className="ws-item"
+                      data-testid="btn-cleanup-orphan-data"
+                      style={{ color: 'var(--terra)', fontSize: 12, marginBottom: 4 }}
+                      onClick={async () => {
+                        const msg =
+                          ws.orphanCount > 0
+                            ? tr(
+                                `Clean up ${ws.orphanCount} leftover item(s) (plus any leftover Company Knowledge / ARAHKAN / Presentations) from previously deleted companies? Data belonging to your active company will remain untouched.`,
+                                `Bersihkan ${ws.orphanCount} data sisa (serta sisa Company Knowledge / ARAHKAN / Presentasi) dari perusahaan yang sudah dihapus sebelumnya? Data milik perusahaan yang tersisa tetap aman.`,
+                              )
+                            : tr(
+                                'Scan and clean up any leftover Company Knowledge, ARAHKAN sessions, or Presentations from previously deleted companies?',
+                                'Pindai dan bersihkan sisa Company Knowledge, sesi ARAHKAN, atau Presentasi dari perusahaan yang sudah dihapus sebelumnya?',
+                              );
+                        if (!confirm(msg)) return;
+                        const res = await ws.cleanupOrphanData();
+                        const total = res.mainRemoved + res.externalRemoved;
+                        toast(
+                          total > 0
+                            ? tr(
+                                `Cleaned up ${total} leftover item(s) from deleted companies.`,
+                                `Berhasil membersihkan ${total} data sisa dari perusahaan yang sudah dihapus.`,
+                              )
+                            : tr('No leftover data found — workspace is clean.', 'Tidak ada data sisa — workspace sudah bersih.'),
+                          total > 0 ? 'teal' : 'sage',
+                        );
+                        setWsOpen(false);
+                      }}
+                    >
+                      <span>
+                        🧹 {tr('Clean up deleted company data', 'Bersihkan data sisa perusahaan')}
+                      </span>
+                      {ws.orphanCount > 0 && <span className="count">{ws.orphanCount}</span>}
+                    </button>
+                  )}
 
                   {addingComp ? (
                     <div className="ws-add">

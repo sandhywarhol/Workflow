@@ -17,7 +17,14 @@
  * - NEVER mutates IndexedDB or input state objects.
  */
 import { summarizeCompanyPerformanceNoDoubleCount } from './documentLearning';
-import { getCompanyScopedKnowledge } from './storage';
+import {
+  detectOverlappingGovernanceIds,
+  getCompanyScopedKnowledge,
+  hasCircularApprovalWorkflow,
+  isInternalPrimaryRecord,
+  resolveMemberActiveAssignments,
+  resolvePositionReportsTo,
+} from './storage';
 import type {
   Brand,
   CompanyKnowledgeState,
@@ -95,7 +102,7 @@ export function normalizeLegacyPerformanceRecords(
   normalized: PerformanceRecord[];
   audit: LegacyPerformanceNormalizationEntry[];
 } {
-  const active = records.filter((r) => r.status !== 'archived');
+  const active = records.filter((r) => r.status !== 'archived' && r.status !== 'superseded');
   const brandNameById = new Map(brands.map((b) => [b.id, b.name]));
 
   // Group by (periodStart, periodEnd, normalized unit, metricFamily) for exact component-sum matching
@@ -222,6 +229,8 @@ export interface BuildPortfolioContextOptions {
   allowedStatuses?: CompanyVerificationStatus[];
   /** Character budget for formatted portfolio header (default 4200 chars) */
   maxChars?: number;
+  /** Optional ISO reference date (YYYY-MM-DD) for temporal validity filtering (defaults to today) */
+  asOfDate?: string;
 }
 
 /**
@@ -255,15 +264,32 @@ export function buildCompanyPortfolioContext(
     return out;
   };
 
-  const profiles = keep(scoped.companyProfiles);
-  const brands = keep(scoped.brands);
-  const guidelines = keep(scoped.brandGuidelines);
-  const products = keep(scoped.products);
-  const services = keep(scoped.services);
-  const strategies = keep(scoped.businessStrategies);
-  const findings = keep(scoped.documentFindings);
-  const rawPerf = keep(scoped.performanceRecords);
+  const todayIso = (options?.asOfDate || '').trim() || new Date().toISOString().slice(0, 10);
+  const isCurrentlyEffective = (item: { effectiveDate?: string; validFrom?: string; validTo?: string }): boolean => {
+    const start = item.effectiveDate || item.validFrom;
+    if (start && start > todayIso) return false;
+    if (item.validTo && item.validTo < todayIso) return false;
+    return true;
+  };
+
+  const profiles = keep(scoped.companyProfiles).filter(isInternalPrimaryRecord);
+  const brands = keep(scoped.brands).filter(isInternalPrimaryRecord);
+  const guidelines = keep(scoped.brandGuidelines).filter(isInternalPrimaryRecord);
+  const products = keep(scoped.products).filter(isInternalPrimaryRecord);
+  const services = keep(scoped.services).filter(isInternalPrimaryRecord);
+  const strategies = keep(scoped.businessStrategies).filter(isInternalPrimaryRecord);
+  const findings = keep(scoped.documentFindings).filter(isInternalPrimaryRecord);
+  const rawPerf = keep(scoped.performanceRecords).filter(isInternalPrimaryRecord);
   const docs = keep(scoped.documents);
+  const activeDepartments = keep(scoped.departments).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activePositions = keep(scoped.positions || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeReportingLines = keep(scoped.reportingRelationships || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeMembers = keep(scoped.members).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeAssignments = keep(scoped.memberAssignments || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeAuthorities = keep(scoped.authorityRules || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeSops = keep(scoped.sops || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activePolicies = keep(scoped.policies || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
+  const activeWorkflows = keep(scoped.approvalWorkflows || []).filter(isInternalPrimaryRecord).filter(isCurrentlyEffective);
 
   const totalEligible =
     profiles.length +
@@ -273,7 +299,16 @@ export function buildCompanyPortfolioContext(
     services.length +
     strategies.length +
     findings.length +
-    rawPerf.length;
+    rawPerf.length +
+    activeDepartments.length +
+    activePositions.length +
+    activeReportingLines.length +
+    activeMembers.length +
+    activeAssignments.length +
+    activeAuthorities.length +
+    activeSops.length +
+    activePolicies.length +
+    activeWorkflows.length;
 
   if (totalEligible === 0) return undefined;
 
@@ -665,18 +700,289 @@ export function buildCompanyPortfolioContext(
     }
   }
 
-  // Assemble all 5 sections with Section E guaranteed (never clipped off the bottom)
+  // --- F. Organization (Phase B1 — active, currently effective departments, positions & reporting lines) ---
+  const deptNameById = new Map(activeDepartments.map((d) => [d.id, d.name]));
+  const posTitleById = new Map(activePositions.map((p) => [p.id, p.title]));
+
+  const orgDepartments = [...activeDepartments]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((d) => {
+      includedEntityIds.push(d.id);
+      return {
+        id: d.id,
+        name: d.name,
+        parentDepartmentName: d.parentDepartmentId ? deptNameById.get(d.parentDepartmentId) : undefined,
+        verificationStatus: d.status,
+      };
+    });
+
+  const ambiguousRelIds = new Set<string>();
+  const orgPositions = [...activePositions]
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map((p) => {
+      includedEntityIds.push(p.id);
+      const repRes = resolvePositionReportsTo(p, scoped.reportingRelationships, { asOfDate: todayIso });
+      if (repRes.ambiguous) {
+        for (const rid of repRes.conflictingRelationshipIds) ambiguousRelIds.add(rid);
+      }
+      const reportsToTitle = repRes.ambiguous
+        ? `[AMBIGUOUS CONFLICT: ${repRes.conflictingManagerIds.map((id) => posTitleById.get(id) || id).join(' vs ')} — human review required]`
+        : repRes.managerPositionId
+          ? posTitleById.get(repRes.managerPositionId)
+          : undefined;
+      return {
+        id: p.id,
+        title: p.title,
+        departmentName: p.departmentId ? deptNameById.get(p.departmentId) : undefined,
+        level: p.level,
+        reportsToTitle,
+        verificationStatus: p.status,
+      };
+    });
+
+  const orgReportingLines = [...activeReportingLines]
+    .map((r) => {
+      includedEntityIds.push(r.id);
+      const subTitle = r.subordinatePositionId ? posTitleById.get(r.subordinatePositionId) : undefined;
+      const mgrTitle = r.managerPositionId ? posTitleById.get(r.managerPositionId) : undefined;
+      if (!subTitle || !mgrTitle) return null;
+      return {
+        id: r.id,
+        subordinateTitle: subTitle,
+        managerTitle: mgrTitle,
+        relationType: r.relationType,
+        verificationStatus: r.status,
+        isConflicting: ambiguousRelIds.has(r.id),
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    .sort((a, b) => a.subordinateTitle.localeCompare(b.subordinateTitle));
+
+  const memberNameById = new Map(activeMembers.map((m) => [m.id, m.name]));
+  const orgMembers = [...activeMembers]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((m) => {
+      includedEntityIds.push(m.id);
+      const aRes = resolveMemberActiveAssignments(m.id, targetId, scoped.memberAssignments, { asOfDate: todayIso });
+      for (const a of aRes.activeAssignments) includedEntityIds.push(a.id);
+      const positionTitles = aRes.activeAssignments
+        .map((a) => posTitleById.get(a.positionId))
+        .filter((x): x is string => Boolean(x));
+      return {
+        id: m.id,
+        name: m.name,
+        positionTitles,
+        departmentName: m.departmentId ? deptNameById.get(m.departmentId) : undefined,
+        hasAssignmentConflict: aRes.hasConflictingPrimary,
+        verificationStatus: m.status,
+      };
+    });
+
+  const orgAuthorities = [...activeAuthorities]
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map((ar) => {
+      includedEntityIds.push(ar.id);
+      const holderParts = [
+        ar.holderMemberId ? memberNameById.get(ar.holderMemberId) : undefined,
+        ar.holderPositionId ? posTitleById.get(ar.holderPositionId) : undefined,
+      ].filter(Boolean);
+      return {
+        id: ar.id,
+        title: ar.title,
+        authorityType: ar.authorityType,
+        holderLabel: holderParts.length ? holderParts.join(' / ') : 'Unspecified',
+        scope: compactText(ar.scope, 90),
+        isAmbiguous: ar.isAmbiguous,
+        verificationStatus: ar.status,
+      };
+    });
+
+  const hasOrgSection =
+    orgDepartments.length > 0 ||
+    orgPositions.length > 0 ||
+    orgReportingLines.length > 0 ||
+    orgMembers.length > 0 ||
+    orgAuthorities.length > 0;
+  const secFLines: string[] = [];
+  if (hasOrgSection) {
+    secFLines.push('\n[F. ORGANIZATION]');
+    if (orgDepartments.length) {
+      const deptSummary = orgDepartments
+        .slice(0, 8)
+        .map((d) => `${d.name}${d.parentDepartmentName ? ` (Parent: ${d.parentDepartmentName})` : ''} [${d.verificationStatus}]`)
+        .join('; ');
+      secFLines.push(`- Departments: ${deptSummary}`);
+    }
+    if (orgPositions.length) {
+      const posSummary = orgPositions
+        .slice(0, 8)
+        .map(
+          (p) =>
+            `${p.title}${p.departmentName ? ` (${p.departmentName})` : ''}${p.reportsToTitle ? ` -> ${p.reportsToTitle}` : ''} [${p.verificationStatus}]`,
+        )
+        .join('; ');
+      secFLines.push(`- Key Positions: ${posSummary}`);
+    }
+    if (orgReportingLines.length) {
+      const relSummary = orgReportingLines
+        .slice(0, 8)
+        .map(
+          (r) =>
+            `${r.subordinateTitle} -> ${r.managerTitle} (${r.relationType}) [${r.verificationStatus}${r.isConflicting ? '|CONFLICT: human review required' : ''}]`,
+        )
+        .join('; ');
+      secFLines.push(`- Reporting Lines: ${relSummary}`);
+    }
+    if (orgMembers.length) {
+      const memSummary = orgMembers
+        .slice(0, 8)
+        .map(
+          (m) =>
+            `${m.name}${m.positionTitles.length ? ` (${m.positionTitles.join(', ')})` : ''}${m.hasAssignmentConflict ? ' [CONFLICTING PRIMARY ASSIGNMENTS]' : ''} [${m.verificationStatus}]`,
+        )
+        .join('; ');
+      secFLines.push(`- People: ${memSummary}`);
+    }
+    if (orgAuthorities.length) {
+      const authSummary = orgAuthorities
+        .slice(0, 6)
+        .map(
+          (a) =>
+            `${a.title} (${a.authorityType}, Holder: ${a.holderLabel}, Scope: ${a.scope}) [${a.verificationStatus}${a.isAmbiguous ? '|AMBIGUOUS' : ''}]`,
+        )
+        .join('; ');
+      secFLines.push(`- Decision Authorities: ${authSummary}`);
+    }
+  }
+
+  // --- G. SOPs, Policies & Approval Workflows (Phase B3 — cleanly separated from Section F) ---
+  const overlapSopIds = detectOverlappingGovernanceIds(activeSops, targetId, { asOfDate: todayIso });
+  const overlapPolicyIds = detectOverlappingGovernanceIds(activePolicies, targetId, { asOfDate: todayIso });
+
+  const govSops = [...activeSops]
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map((s) => {
+      includedEntityIds.push(s.id);
+      return {
+        id: s.id,
+        sopCode: s.sopCode,
+        title: s.title,
+        versionLabel: s.versionLabel,
+        stepCount: (s.steps || []).length,
+        isExpiredReview: Boolean(s.reviewDate && s.reviewDate < todayIso),
+        hasOverlapConflict: overlapSopIds.has(s.id),
+        verificationStatus: s.status,
+      };
+    });
+
+  const govPolicies = [...activePolicies]
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map((p) => {
+      includedEntityIds.push(p.id);
+      return {
+        id: p.id,
+        policyCode: p.policyCode,
+        title: p.title,
+        category: p.category,
+        versionLabel: p.versionLabel,
+        isExpiredReview: Boolean(p.reviewDate && p.reviewDate < todayIso),
+        hasOverlapConflict: overlapPolicyIds.has(p.id),
+        verificationStatus: p.status,
+      };
+    });
+
+  const govWorkflows = [...activeWorkflows]
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map((w) => {
+      includedEntityIds.push(w.id);
+      const isCircular = Boolean(w.hasCircularEscalation || hasCircularApprovalWorkflow(w.steps));
+      return {
+        id: w.id,
+        title: w.title,
+        triggerCondition: w.triggerCondition ? compactText(w.triggerCondition, 80) : undefined,
+        stepCount: (w.steps || []).length,
+        hasAmbiguousApprover: (w.steps || []).some((st) => st.isAmbiguousApprover),
+        hasCircularEscalation: isCircular || undefined,
+        verificationStatus: w.status,
+      };
+    });
+
+  const hasGovSection = govSops.length > 0 || govPolicies.length > 0 || govWorkflows.length > 0;
+  const secGLines: string[] = [];
+  if (hasGovSection) {
+    secGLines.push('\n[G. SOPS, POLICIES & APPROVAL WORKFLOWS]');
+    if (govSops.length) {
+      secGLines.push(
+        `- SOPs: ${govSops
+          .slice(0, 6)
+          .map(
+            (s) =>
+              `${s.sopCode ? `${s.sopCode} ` : ''}${s.title}${s.versionLabel ? ` (${s.versionLabel})` : ''} (${s.stepCount} steps) [${s.verificationStatus}${s.hasOverlapConflict ? '|OVERLAP CONFLICT' : ''}${s.isExpiredReview ? '|REVIEW OVERDUE' : ''}]`,
+          )
+          .join('; ')}`,
+      );
+    }
+    if (govPolicies.length) {
+      secGLines.push(
+        `- Policies: ${govPolicies
+          .slice(0, 6)
+          .map(
+            (p) =>
+              `${p.policyCode ? `${p.policyCode} ` : ''}${p.title}${p.category ? ` (${p.category})` : ''}${p.versionLabel ? ` ${p.versionLabel}` : ''} [${p.verificationStatus}${p.hasOverlapConflict ? '|OVERLAP CONFLICT' : ''}${p.isExpiredReview ? '|REVIEW OVERDUE' : ''}]`,
+          )
+          .join('; ')}`,
+      );
+    }
+    if (govWorkflows.length) {
+      secGLines.push(
+        `- Approval Workflows: ${govWorkflows
+          .slice(0, 6)
+          .map(
+            (w) =>
+              `${w.title}${w.triggerCondition ? ` (Trigger: ${w.triggerCondition})` : ''} (${w.stepCount} steps) [${w.verificationStatus}${w.hasCircularEscalation ? '|CIRCULAR ESCALATION CONFLICT — INVALID CHAIN' : ''}${w.hasAmbiguousApprover ? '|AMBIGUOUS APPROVER' : ''}]`,
+          )
+          .join('; ')}`,
+      );
+    }
+  }
+
+  // Assemble all sections A–E first (NEVER sacrifice Sections A–E for Section F or G)
   const headText = [...lines, ...secCLines].join('\n');
   const secDText = secDLines.join('\n');
   const secEText = secELines.join('\n');
-  let formattedText = [headText, secDText, secEText].filter(Boolean).join('\n');
-  if (formattedText.length > maxChars) {
+  let secFText = secFLines.join('\n');
+  if (secFText.length > 900) {
+    secFText = `${secFText.slice(0, 895).trimEnd()}…`;
+  }
+  let secGText = secGLines.join('\n');
+  if (secGText.length > 800) {
+    secGText = `${secGText.slice(0, 795).trimEnd()}…`;
+  }
+
+  let baseAE = [headText, secDText, secEText].filter(Boolean).join('\n');
+  if (baseAE.length > maxChars) {
     // Preserve Section E intact; compact Section D or head only if strictly needed
     const remainingForD = Math.max(400, maxChars - headText.length - secEText.length - 60);
     const trimmedD = secDText.length > remainingForD ? `${secDText.slice(0, remainingForD).trimEnd()}…` : secDText;
-    formattedText = [headText, trimmedD, secEText].filter(Boolean).join('\n');
-    if (formattedText.length > maxChars) {
-      formattedText = `${formattedText.slice(0, maxChars - 45).trimEnd()}\n… [Portfolio header truncated to budget]`;
+    baseAE = [headText, trimmedD, secEText].filter(Boolean).join('\n');
+    if (baseAE.length > maxChars) {
+      baseAE = `${baseAE.slice(0, maxChars - 45).trimEnd()}\n… [Portfolio header truncated to budget]`;
+    }
+  }
+
+  let formattedText = baseAE;
+  if (secFText) {
+    const remainingForF = maxChars - formattedText.length - 2;
+    if (remainingForF >= 120) {
+      const fittedF = secFText.length <= remainingForF ? secFText : `${secFText.slice(0, remainingForF - 4).trimEnd()}…`;
+      formattedText = `${formattedText}\n${fittedF}`;
+    }
+  }
+  if (secGText) {
+    const remainingForG = maxChars - formattedText.length - 2;
+    if (remainingForG >= 120) {
+      const fittedG = secGText.length <= remainingForG ? secGText : `${secGText.slice(0, remainingForG - 4).trimEnd()}…`;
+      formattedText = `${formattedText}\n${fittedG}`;
     }
   }
 
@@ -696,6 +1002,26 @@ export function buildCompanyPortfolioContext(
       operationalConstraints,
       missingInformation,
     },
+    ...(hasOrgSection
+      ? {
+          organization: {
+            departments: orgDepartments,
+            positions: orgPositions,
+            reportingLines: orgReportingLines,
+            ...(orgMembers.length ? { members: orgMembers } : {}),
+            ...(orgAuthorities.length ? { authorities: orgAuthorities } : {}),
+          },
+        }
+      : {}),
+    ...(hasGovSection
+      ? {
+          governance: {
+            sops: govSops,
+            policies: govPolicies,
+            approvalWorkflows: govWorkflows,
+          },
+        }
+      : {}),
     includedEntityIds: [...new Set(includedEntityIds)],
     excludedArchivedCount,
     formattedText,

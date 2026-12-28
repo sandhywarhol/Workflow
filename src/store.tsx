@@ -1,10 +1,18 @@
 import { ReactNode, createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { current, produce } from 'immer';
 import { get, set } from 'idb-keyval';
-import { Lang, Project, ProjectCore, State } from './types';
+import { CompanyLogoMeta, Lang, Project, ProjectCore, State, WorkflowProfileId } from './types';
+import { createDefaultWorkflowConfig } from './workflow/adaptiveConfig';
 import { buildAllChunks, mergeBuiltinDocs } from './ai/knowledge/rag';
 import { syncManualProjectEditsToCanonicalFacts } from './ai/agent/canonicalFacts';
 import { isApproved } from './calc';
+import {
+  countMainStateOrphans,
+  purgeCompanyFromExternalStores,
+  purgeCompanyFromMainState,
+  purgeOrphansFromExternalStores,
+  purgeOrphansFromMainState,
+} from './companyCleanup';
 
 const KEY = 'creative-workflow-state-v1';
 const BACKUP_KEY = 'creative-workflow-pre-decommission-backup-v1';
@@ -381,6 +389,18 @@ export function useWorkspace() {
     });
   };
 
+  const setCompanyLogoMeta = (id: string, logo: CompanyLogoMeta | undefined) => {
+    update((d) => {
+      const target = (d.companies || []).find((c) => c.id === id);
+      if (!target) return;
+      if (logo) {
+        target.logo = logo;
+      } else {
+        delete target.logo;
+      }
+    });
+  };
+
   const claimUnassignedAsCompany = (name: string) => {
     const trimmed = name.trim();
     if (!trimmed) return undefined;
@@ -402,17 +422,24 @@ export function useWorkspace() {
     return id;
   };
 
-  const deleteCompany = (id: string) =>
+  const deleteCompany = (id: string) => {
     update((d) => {
-      d.companies = (d.companies || []).filter((c) => c.id !== id);
-      d.projects.forEach((p) => {
-        if (p.companyId === id) delete p.companyId;
-      });
-      (d.storyboards || []).forEach((sb) => {
-        if (sb.companyId === id) delete sb.companyId;
-      });
-      if (d.settings.activeCompanyId === id) delete d.settings.activeCompanyId;
+      purgeCompanyFromMainState(d, id);
     });
+    void purgeCompanyFromExternalStores(id);
+  };
+
+  const orphanCount = countMainStateOrphans(state);
+
+  const cleanupOrphanData = async (): Promise<{ mainRemoved: number; externalRemoved: number }> => {
+    let mainRemoved = 0;
+    const validIds = (state.companies || []).map((c) => c.id);
+    update((d) => {
+      mainRemoved = purgeOrphansFromMainState(d).removedCount;
+    });
+    const ext = await purgeOrphansFromExternalStores(validIds);
+    return { mainRemoved, externalRemoved: ext.removedCount };
+  };
 
   return {
     companies,
@@ -425,11 +452,14 @@ export function useWorkspace() {
     gallery,
     calendarEvents,
     agentSessions,
+    orphanCount,
     setActiveCompany,
     addCompany,
     renameCompany,
+    setCompanyLogoMeta,
     claimUnassignedAsCompany,
     deleteCompany,
+    cleanupOrphanData,
   };
 }
 
@@ -461,15 +491,17 @@ export function usePatch(id: string) {
   );
 }
 
-export function newProject(core: ProjectCore): Project {
+export function newProject(core: ProjectCore, opts?: { workflowProfile?: WorkflowProfileId }): Project {
   const now = new Date().toISOString();
   const safeName = (core?.name || '').trim() || 'Untitled Project';
+  const workflowConfig = createDefaultWorkflowConfig(opts?.workflowProfile || 'flexible', now);
   return {
     ...core,
     name: safeName,
     id: uid(),
     createdAt: now,
     status: 'assessment',
+    workflowConfig,
     assessment: {
       background: '',
       problem: '',

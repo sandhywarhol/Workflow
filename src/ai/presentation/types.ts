@@ -165,6 +165,12 @@ export interface NarrativePlan {
   recommendedStages: string[];
 }
 
+import type {
+  DesignFidelityReport,
+  DesignReferenceFidelityMode,
+  DesignReferenceProfile,
+} from './designReferenceTypes';
+
 export type DesignPresetId =
   | 'editorial_minimalist'
   | 'modern_corporate'
@@ -240,6 +246,8 @@ export interface DesignPresetSpec {
   archived?: boolean;
   sourceReferenceName?: string;
   notes?: string;
+  /** Optional full high-fidelity cloned DesignReferenceProfile (persisted in design preset store) */
+  referenceProfile?: DesignReferenceProfile;
 }
 
 export interface DesignReferenceAnalysis {
@@ -252,6 +260,10 @@ export interface DesignReferenceAnalysis {
   visualTone: string;
   recommendedCoverArchetype: CoverArchetypeId;
   suggestedPresetSpec: DesignPresetSpec;
+  /** Full high-fidelity DesignReferenceProfile (extracted from PPTX OpenXML structure) */
+  profile?: DesignReferenceProfile;
+  /** Non-content fingerprint tokens strictly for post-generation anti-leakage verification */
+  referenceTextFingerprints?: string[];
   warnings: string[];
   /** Enforces strict separation: a Design Reference NEVER enters Content Sources unless opted in */
   strictlyDesignOnly: true;
@@ -262,6 +274,16 @@ export interface CustomDesignPresetStoreState {
   schemaVersion: 1;
   updatedAt: string;
   presets: DesignPresetSpec[];
+}
+
+export type SlideTransitionType = 'fade' | 'morph' | 'push' | 'none';
+
+export interface SlideTransitionConfig {
+  type: SlideTransitionType;
+  /** Transition duration in seconds (default 0.7s = 700ms) */
+  durationSec: number;
+  /** Manual slide advance on click (always true by default) */
+  advanceOnClick: boolean;
 }
 
 export interface PresentationPlan {
@@ -276,6 +298,8 @@ export interface PresentationPlan {
   designPresetName?: string;
   coverArchetype?: CoverArchetypeId;
   designReferenceName?: string;
+  /** Presentation-level native PowerPoint slide transition settings (defaults to Fade 0.7s On Click) */
+  transition?: SlideTransitionConfig;
   slides: PresentationSlideSpec[];
   missingInformation: string[];
   sourceReferences: string[];
@@ -366,6 +390,7 @@ export interface PresentationRecord {
   coverArchetype?: CoverArchetypeId;
   designReferenceName?: string;
   qualityReport?: PresentationQualityReport;
+  designFidelityReport?: DesignFidelityReport;
 }
 
 export interface PresentationWorkspaceDoc {
@@ -412,6 +437,7 @@ export interface PresentationVisualAsset {
 
 export interface PresentationWorkspace {
   presentationId: string;
+  companyId?: string;
   sessionId?: string;
   title: string;
   objective: string;
@@ -432,7 +458,10 @@ export interface PresentationWorkspace {
   customPresetId?: string;
   coverArchetype?: CoverArchetypeId;
   designFreedom?: DesignFreedomMode;
+  referenceFidelity?: DesignReferenceFidelityMode;
   designReference?: DesignReferenceAnalysis;
+  /** Presentation-level native slide transition configuration (defaults to Fade 0.7s On Click) */
+  transition?: SlideTransitionConfig;
   /** Strictly isolated visual assets (real photos, logos, diagrams) for this presentation only */
   visualAssets?: PresentationVisualAsset[];
   createdAt: string;

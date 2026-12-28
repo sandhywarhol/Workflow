@@ -86,16 +86,26 @@ export async function assemblePresentationSourceManifest(
     });
   }
 
-  // 2. Centralized Knowledge Context Assembly — strictly respects workspace opt-in flags!
+  // 2. Centralized Knowledge Context Assembly — strictly respects workspace opt-in flags & active company isolation!
   const allowCompanyKnowledge = ws ? Boolean(ws.includeCompanyKnowledge) : true;
   const allowProjectData = ws ? Boolean(ws.selectedProjectId && params.activeProject?.id === ws.selectedProjectId) : Boolean(params.activeProject);
   const allowProfessionalKb = ws ? ws.includeProfessionalKnowledge !== false : true;
 
+  const activeCompanyScope = ws
+    ? ws.companyId || ws.selectedCompanyId || params.companyId
+    : params.companyId;
+  const projectMatchesCompany =
+    !activeCompanyScope ||
+    !params.activeProject?.companyId ||
+    params.activeProject.companyId === activeCompanyScope;
+
+  const effectiveProject = allowProjectData && projectMatchesCompany ? params.activeProject : null;
   const effectiveCompanyId = allowCompanyKnowledge
-    ? ws?.selectedCompanyId || (allowProjectData ? params.activeProject?.companyId : undefined) || params.companyId
+    ? ws
+      ? ws.selectedCompanyId || ws.companyId || params.companyId
+      : params.companyId || effectiveProject?.companyId
     : undefined;
   const effectiveCompanyKnowledge = allowCompanyKnowledge ? params.companyKnowledge : undefined;
-  const effectiveProject = allowProjectData ? params.activeProject : null;
 
   const assembled = await assembleKnowledgeContext({
     project: effectiveProject,
@@ -105,6 +115,7 @@ export async function assemblePresentationSourceManifest(
     professionalDocs: allowProfessionalKb ? params.professionalDocs : [],
     professionalChunks: allowProfessionalKb ? params.professionalChunks : [],
     aiSettings: params.aiSettings,
+    sessionKey: effectiveCompanyId ? `pres:${effectiveCompanyId}` : 'pres:default',
     companyKnowledge: effectiveCompanyKnowledge,
     topKProfessional: allowProfessionalKb ? 4 : 0,
     topKCompany: allowCompanyKnowledge ? 6 : 0,

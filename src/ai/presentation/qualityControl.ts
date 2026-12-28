@@ -13,7 +13,7 @@
  * without EVER altering verified facts, numbers, or governance labels.
  */
 import JSZip from 'jszip';
-import { buildPptxFromPlan } from './pptxExporter';
+import { buildPptxFromPlan, type CompanyLogoPptxAsset } from './pptxExporter';
 import type { PresentationLayoutAudit } from './layoutEngine';
 import type {
   CoverArchetypeId,
@@ -23,6 +23,8 @@ import type {
   PresentationQualityReport,
   SourceCoverageManifest,
 } from './types';
+import type { DesignReferenceFidelityMode, DesignReferenceProfile } from './designReferenceTypes';
+import type { ReconstructedSlideTrace } from './referenceReconstructor';
 
 const MAX_QC_PASSES = 2;
 
@@ -207,14 +209,29 @@ function applySafeLayoutCorrections(plan: PresentationPlan): { plan: Presentatio
 
 export async function runPresentationQualityControl(params: {
   plan: PresentationPlan;
-  built: { base64: string; fileName: string; sizeBytes: number; layoutAudit: PresentationLayoutAudit };
+  built: {
+    base64: string;
+    fileName: string;
+    sizeBytes: number;
+    layoutAudit: PresentationLayoutAudit;
+    reconstructionTraces?: ReconstructedSlideTrace[];
+  };
   coverageManifest?: SourceCoverageManifest;
   revision: number;
   designPreset?: DesignPresetSpec;
   coverArchetype?: CoverArchetypeId;
+  referenceProfile?: DesignReferenceProfile;
+  referenceFidelity?: DesignReferenceFidelityMode;
+  companyLogo?: CompanyLogoPptxAsset;
 }): Promise<{
   plan: PresentationPlan;
-  built: { base64: string; fileName: string; sizeBytes: number; layoutAudit: PresentationLayoutAudit };
+  built: {
+    base64: string;
+    fileName: string;
+    sizeBytes: number;
+    layoutAudit: PresentationLayoutAudit;
+    reconstructionTraces?: ReconstructedSlideTrace[];
+  };
   report: PresentationQualityReport;
 }> {
   let currentPlan = params.plan;
@@ -236,6 +253,9 @@ export async function runPresentationQualityControl(params: {
       revision: params.revision,
       designPreset: params.designPreset,
       coverArchetype: params.coverArchetype,
+      referenceProfile: params.referenceProfile,
+      referenceFidelity: params.referenceFidelity,
+      companyLogo: params.companyLogo,
     });
     editCheck = await verifyPptxEditability(currentBuilt.base64, currentPlan.slides.length);
     inspection = inspectPlanIssues(currentPlan, currentBuilt.layoutAudit, params.coverageManifest, editCheck.editable);

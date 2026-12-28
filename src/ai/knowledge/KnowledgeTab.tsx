@@ -402,23 +402,25 @@ export function KnowledgeTab() {
             const docChunks = chunks.filter((c) => c.docId === d.id);
             return (
               <div className="card lib-card" key={d.id} style={{ opacity: d.enabled ? 1 : 0.55 }}>
-                <div className="row between" style={{ alignItems: 'flex-start', gap: 8 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <b style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3 }}>{d.title}</b>
-                    <small className="muted" style={{ display: 'block', marginTop: 3 }}>
+                <div className="row between" style={{ alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 160px', minWidth: 0 }}>
+                    <b style={{ display: 'block', fontSize: 13.5, lineHeight: 1.3, overflowWrap: 'anywhere' }}>{d.title}</b>
+                    <small className="muted" style={{ display: 'block', marginTop: 3, overflowWrap: 'anywhere' }}>
                       {d.sourceFile} · v{d.version}
                     </small>
                   </div>
-                  {d.isGuideline ? (
-                    <Badge tone="teal">{tr('Guidelines', 'Panduan Agent')}</Badge>
-                  ) : (
-                    <Badge tone={docChunks.length > 0 ? 'sage' : 'grey'}>
-                      {docChunks.length} chunks
-                    </Badge>
-                  )}
+                  <div style={{ flexShrink: 0 }}>
+                    {d.isGuideline ? (
+                      <Badge tone="teal">{tr('Guidelines', 'Panduan Agent')}</Badge>
+                    ) : (
+                      <Badge tone={docChunks.length > 0 ? 'sage' : 'grey'}>
+                        {docChunks.length} chunks
+                      </Badge>
+                    )}
+                  </div>
                 </div>
                 <div style={{ marginTop: 8 }}>
-                  <span className="badge grey" style={{ fontSize: 10 }}>
+                  <span className="badge grey" style={{ fontSize: 10, maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
                     {d.category}
                   </span>
                 </div>
@@ -429,7 +431,7 @@ export function KnowledgeTab() {
                   <button type="button" className="btn ghost sm" onClick={() => toggleEnabled(d)}>
                     {d.enabled ? tr('Disable', 'Nonaktifkan') : tr('Enable', 'Aktifkan')}
                   </button>
-                  <button type="button" className="btn ghost sm" style={{ color: 'var(--terra)' }} onClick={() => deleteDoc(d)}>
+                  <button type="button" className="btn ghost sm" style={{ color: '#b93818' }} onClick={() => deleteDoc(d)}>
                     {tr('Delete', 'Hapus')}
                   </button>
                 </div>

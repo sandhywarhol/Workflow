@@ -535,6 +535,48 @@ export interface DocumentBrandingConfig {
   disableFooterIdentity?: boolean;
 }
 
+export type FinalApprovalActionType =
+  | 'approval_required'
+  | 'manual_input_required'
+  | 'review_edit_required'
+  | 'verification_required';
+
+export type VerificationOutcomeStatus =
+  | 'proposed'
+  | 'needs_confirmation'
+  | 'confirmed'
+  | 'verified'
+  | 'approved'
+  | 'rejected'
+  | 'resolved'
+  | 'unverified';
+
+export interface FinalApprovalDecisionRecord {
+  itemId: string;
+  section: string;
+  label: string;
+  actionType: FinalApprovalActionType;
+  /** Explicit verification outcome (Confirmed vs Verified vs Approved vs Rejected vs Resolved) */
+  outcomeStatus?: VerificationOutcomeStatus;
+  /** Specific user action invoked (e.g. confirm_existing, change_value, fill_information, approve, reject, revise, verify, mark_unverified, replace_source, resolve) */
+  actionLabel?: string;
+  approvedBy: string;
+  approvedAt: string;
+  previousValue?: string;
+  newValue?: string;
+  note?: string;
+}
+
+export interface FinalApprovalAudit {
+  status: 'draft' | 'in_review' | 'final';
+  finalizedAt?: string;
+  finalizedBy?: string;
+  /** Per-section content fingerprints captured at finalization to detect post-final edits */
+  sectionFingerprints?: Record<string, string>;
+  /** Internal audit trail of approved/confirmed items (never exported to final PDF) */
+  decisions: FinalApprovalDecisionRecord[];
+}
+
 export interface DocumentBrandingOverride {
   mode: 'global' | 'custom' | 'none';
   custom?: DocumentBrandingConfig;
@@ -543,9 +585,58 @@ export interface DocumentBrandingOverride {
   capturedAt?: string;
 }
 
+export interface ContentPillarItem {
+  id: string;
+  name: string;
+  purpose: string;
+  keyMessage: string;
+  targetAudienceSegment?: string;
+  channels?: string[];
+  /** Explicit IDs of StructuredDeliverable items supporting this pillar */
+  linkedDeliverableIds?: string[];
+  status?: DataStatus | 'rejected';
+  authority?: DataAuthorityLevel;
+  source?: string;
+}
+
+export interface CreativeStrategyModel {
+  creativeConcept?: {
+    bigIdea?: string;
+    coreMessage?: string;
+    emotionalHook?: string;
+    status?: DataStatus | 'rejected';
+  };
+  creativeDirection?: {
+    visualTreatment?: string;
+    toneOfVoice?: string;
+    artDirectionNotes?: string;
+    referenceStyle?: string;
+    status?: DataStatus | 'rejected';
+  };
+  contentStrategy?: {
+    channelRoles?: string;
+    publishingCadence?: string;
+    ctaAndConversion?: string;
+    distributionPlan?: string;
+    status?: DataStatus | 'rejected';
+  };
+  contentPillars?: ContentPillarItem[];
+  productionRequirements?: {
+    equipment?: string[];
+    talents?: string[];
+    locations?: string[];
+    crewSummary?: string;
+    shootDays?: number;
+    specialNotes?: string;
+    status?: DataStatus | 'rejected';
+  };
+}
+
 export interface Proposal {
   approach: string;
   rationale: string;
+  /** Phase 5: Optional structured creative breakdown coexisting with proposal.approach & proposal.rationale */
+  creativeStrategy?: CreativeStrategyModel;
   activities: PlanActivity[];
   /** Canonical separated Deliverables entity (never conflated with production activities) */
   deliverables?: StructuredDeliverable[];
@@ -579,12 +670,26 @@ export interface Proposal {
   batchClarification?: BatchClarification;
   /** Optional document-level footer branding override (frozen into ProposalVersion snapshots) */
   branding?: DocumentBrandingOverride;
+  /** Final Approval Workflow audit metadata (internal only; never rendered in final PDF export) */
+  finalApproval?: FinalApprovalAudit;
+}
+
+export interface CompanyLogoMeta {
+  hasLogo: boolean;
+  assetKey: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  sha256: string;
+  updatedAt: string;
 }
 
 export interface Company {
   id: string;
   name: string;
   createdAt: string;
+  logo?: CompanyLogoMeta;
 }
 
 export interface ProjectCore {
@@ -745,6 +850,98 @@ export interface HistoryEvent {
   text: { en: string; id: string };
 }
 
+/* ==================== FLEXIBLE WORKFLOW & ADAPTIVE FORMS (PHASE F1) ==================== */
+
+export type WorkflowComponentKey =
+  | 'objectives'
+  | 'scope'
+  | 'deliverables'
+  | 'budget'
+  | 'kpi'
+  | 'timeline'
+  | 'pic'
+  | 'resources'
+  | 'storyboard'
+  | 'approval'
+  | 'monitoring'
+  | 'reporting'
+  | 'documentation'
+  | 'evaluation'
+  | 'closure';
+
+/** Dimension A: Requirement policy for a workflow component */
+export type WorkflowRequirement = 'required' | 'optional' | 'not_applicable';
+
+/**
+ * Dimension B: Authoritative information completeness status.
+ * 'completed' means populated with a valid value; it NEVER implies management approval,
+ * verification, or authorization.
+ */
+export type InformationStatus = 'empty' | 'pending' | 'completed';
+
+/** Dimension C: Non-authoritative Agent Proposed lifecycle */
+export type AgentProposalLifecycle = 'draft' | 'accepted' | 'edited_and_applied' | 'discarded';
+
+export type WorkflowProfileId =
+  | 'flexible'
+  | 'standard_full'
+  | 'lightweight_execution'
+  | 'strategy_only'
+  | 'custom';
+
+export interface WorkflowGovernanceEvidenceRef {
+  sourceType: 'company_policy' | 'approval_workflow' | 'financial_threshold' | 'assigner_mandate' | 'manual_lock';
+  companyId: string;
+  recordId?: string;
+  recordTitle?: string;
+}
+
+export interface WorkflowComponentPolicy {
+  component: WorkflowComponentKey;
+  requirement: WorkflowRequirement;
+  pendingReason?: string;
+  notApplicableReason?: string;
+  governanceLocked?: boolean;
+  governanceLockReason?: string;
+  governanceEvidenceRef?: WorkflowGovernanceEvidenceRef;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface WorkflowConfigAuditEvent {
+  id: string;
+  ts: string;
+  actor: string;
+  changeType:
+    | 'profile_change'
+    | 'component_requirement_change'
+    | 'pending_marked'
+    | 'execution_without_formal_approval';
+  component?: WorkflowComponentKey;
+  previousValue?: string;
+  nextValue?: string;
+  reason?: string;
+}
+
+export interface ExecutionAuthorizationRecord {
+  mode: 'formal_management_approval' | 'self_authorized_no_formal_approval';
+  authorizedBy: string;
+  authorizedAt: string;
+  reason?: string;
+  approvalRecordId?: string;
+}
+
+export interface ProjectWorkflowConfig {
+  configVersion: 1;
+  profile: WorkflowProfileId;
+  /** Optional explicit assigner approval mandate (never auto-inferred from origin === 'assigned') */
+  assignerRequiresApproval?: boolean;
+  components: Partial<Record<WorkflowComponentKey, WorkflowComponentPolicy>>;
+  executionAuthorization?: ExecutionAuthorizationRecord;
+  auditLog: WorkflowConfigAuditEvent[];
+  updatedAt: string;
+}
+
 export interface Project extends ProjectCore {
   id: string;
   createdAt: string;
@@ -801,6 +998,8 @@ export interface Project extends ProjectCore {
     };
   };
   aiMeta?: Record<string, AiSectionMeta>;
+  /** Optional project-level adaptive workflow configuration (Phase F1; legacy projects resolve virtually to standard_full) */
+  workflowConfig?: ProjectWorkflowConfig;
   /** Traceable Knowledge Library references & classification metadata used when drafting/updating */
   knowledgeRefs?: KnowledgeCitation[];
   knowledgeQueryMeta?: {
@@ -830,6 +1029,8 @@ export interface Storyboard {
   description: string;
   companyId?: string;
   projectId?: string;
+  /** Phase 5: Optional link to a specific StructuredDeliverable.id (multiple storyboards may reference one deliverable) */
+  deliverableId?: string;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -1028,6 +1229,122 @@ export interface AgentUxFeedback {
   errorRecovery?: string;
 }
 
+export type ChangeProposalStatus = 'pending' | 'applied' | 'rejected' | 'superseded' | 'rolled_back';
+
+export type ChangeOperation = 'update' | 'add' | 'remove';
+
+export type StructuralCollectionKey =
+  | 'deliverables'
+  | 'activities'
+  | 'milestones'
+  | 'budget'
+  | 'kpis'
+  | 'riskRegister'
+  | 'contentPillars';
+
+export type ChangeProposalSection =
+  | 'identity'
+  | 'assessment'
+  | 'strategy'
+  | 'deliverables'
+  | 'timeline'
+  | 'activities'
+  | 'milestones'
+  | 'budget'
+  | 'kpis'
+  | 'team'
+  | 'risks';
+
+export interface ProposedChangeItem {
+  id: string;
+  /** Phase 4: operation kind (defaults to 'update' for backward compatibility) */
+  op?: ChangeOperation;
+  /** Phase 4: target collection when op is 'add' or 'remove' */
+  collection?: StructuralCollectionKey;
+  /** Phase 4: unique entity ID for structural 'add' or 'remove' */
+  itemId?: string;
+  /** Phase 4: full validated entity payload for structural 'add' */
+  itemPayload?: Record<string, unknown>;
+  /** Phase 4: per-item approval selection in ChangeProposalCard (defaults to true) */
+  selected?: boolean;
+  section: ChangeProposalSection;
+  /** Canonical path on Project, e.g. 'owner', 'proposal.approach', 'proposal.activities[id=act-1].pic' */
+  fieldPath: string;
+  label: string;
+  beforeValue: unknown;
+  afterValue: unknown;
+  beforeDisplay: string;
+  afterDisplay: string;
+  reason: string;
+  evidence: string;
+  expectedImpact: string;
+  touchesArahkanAnchor?: boolean;
+  arahkanAnchorReason?: string;
+}
+
+export interface ProposedChangeSet {
+  id: string;
+  projectId: string;
+  companyId?: string;
+  kind: 'recommendation' | 'optimization' | 'direct_edit';
+  title: string;
+  summary: string;
+  items: ProposedChangeItem[];
+  validationPreview: {
+    preflightReady: boolean;
+    failCount: number;
+    warnCount: number;
+    passCount: number;
+    notes: string[];
+  };
+  requiresArahkanOverride: boolean;
+  touchesFinalizedDoc: boolean;
+  createdAt: string;
+  status: ChangeProposalStatus;
+  appliedAt?: string;
+  rejectedAt?: string;
+  rejectReason?: string;
+  rolledBackAt?: string;
+  appliedChangeRecordId?: string;
+}
+
+export interface AppliedChangeFieldSnapshot {
+  /** Phase 4: operation kind (defaults to 'update') */
+  op?: ChangeOperation;
+  /** Phase 4: target collection for structural 'add' / 'remove' */
+  collection?: StructuralCollectionKey;
+  /** Phase 4: target entity ID for structural 'add' / 'remove' */
+  itemId?: string;
+  fieldPath: string;
+  label: string;
+  beforeValue: unknown;
+  afterValue: unknown;
+  beforeDisplay: string;
+  afterDisplay: string;
+}
+
+export type AppliedChangeSource =
+  | 'direct_edit'
+  | 'staged_proposal'
+  | 'flow_b'
+  | 'structural_add'
+  | 'structural_remove';
+
+export interface AppliedChangeRecord {
+  id: string;
+  proposalId?: string;
+  projectId: string;
+  companyId?: string;
+  /** Phase 4: origin of the mutation for unified change governance */
+  source?: AppliedChangeSource;
+  appliedAt: string;
+  summary: string;
+  fieldSnapshots: AppliedChangeFieldSnapshot[];
+  status: 'applied' | 'rolled_back';
+  rolledBackAt?: string;
+  postFinalReapprovalTriggered?: boolean;
+}
+
 export interface AgentMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -1049,6 +1366,10 @@ export interface AgentMessage {
   perf?: AgentPerfMetrics;
   failedTasks?: string[];
   uxFeedback?: AgentUxFeedback;
+  /** Phase 3: Staged Change Proposal (never persisted to authoritative project before user approval) */
+  proposedChangeSet?: ProposedChangeSet;
+  /** Phase 3: Reversible change record for safe Undo / Rollback with conflict detection */
+  appliedChangeRecord?: AppliedChangeRecord;
 }
 
 export interface AgentSession {

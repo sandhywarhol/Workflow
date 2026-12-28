@@ -17,9 +17,22 @@ import type {
   DesignPresetSpec,
   PresentationPlan,
   PresentationSlideSpec,
+  SlideTransitionConfig,
 } from './types';
+import { applySlideTransitionsToPptxBase64 } from './slideTransitions';
 import { getBuiltInDesignPreset } from './designPresets';
 import { renderCoverSlide } from './coverRenderer';
+import {
+  reconstructContentSlideFromReference,
+  reconstructCoverFromReference,
+  type ReconstructedSlideTrace,
+} from './referenceReconstructor';
+import { planReferenceMatches } from './layoutMatcher';
+import { detectThemeMismatch } from './assetIntelligence';
+import type {
+  DesignReferenceFidelityMode,
+  DesignReferenceProfile,
+} from './designReferenceTypes';
 import {
   CanvasMetrics,
   PresentationLayoutAudit,
@@ -1591,6 +1604,54 @@ function renderSplitVisualContent(
   }
 }
 
+export interface CompanyLogoPptxAsset {
+  dataUrl: string;
+  width: number;
+  height: number;
+  companyName?: string;
+}
+
+function stampCompanyLogoOnSlide(
+  pptx: PptxGenJS,
+  slide: PptxGenJS.Slide,
+  isCover: boolean,
+  canvas: CanvasMetrics,
+  logo?: CompanyLogoPptxAsset,
+) {
+  if (!logo?.dataUrl || !logo.dataUrl.startsWith('data:image/')) return;
+  const maxW = isCover ? 1.35 : 0.85;
+  const maxH = isCover ? 0.48 : 0.28;
+  const natW = Math.max(1, logo.width || 1);
+  const natH = Math.max(1, logo.height || 1);
+  const scale = Math.min(maxW / natW, maxH / natH);
+  const w = Number((natW * scale).toFixed(3));
+  const h = Number((natH * scale).toFixed(3));
+  const x = Number((canvas.width - w - (isCover ? 0.45 : 0.35)).toFixed(3));
+  const y = isCover ? 0.32 : 0.14;
+
+  if (isCover) {
+    const padX = 0.08;
+    const padY = 0.05;
+    slide.addShape(pptx.ShapeType.roundRect, {
+      x: Number((x - padX).toFixed(3)),
+      y: Number((y - padY).toFixed(3)),
+      w: Number((w + padX * 2).toFixed(3)),
+      h: Number((h + padY * 2).toFixed(3)),
+      fill: { color: 'FFFFFF', transparency: 8 },
+      line: { color: 'CBD5E1', width: 0.5 },
+      rectRadius: 0.08,
+    });
+  }
+
+  slide.addImage({
+    data: logo.dataUrl,
+    x,
+    y,
+    w,
+    h,
+  });
+}
+
 export async function buildPptxFromPlan(
   plan: PresentationPlan,
   opts?: {
@@ -1598,15 +1659,41 @@ export async function buildPptxFromPlan(
     layout?: '16x9' | 'a4';
     designPreset?: DesignPresetSpec;
     coverArchetype?: CoverArchetypeId;
+    referenceProfile?: DesignReferenceProfile;
+    referenceFidelity?: DesignReferenceFidelityMode;
+    transition?: Partial<SlideTransitionConfig>;
+    companyLogo?: CompanyLogoPptxAsset;
   },
-): Promise<{ base64: string; fileName: string; sizeBytes: number; layoutAudit: PresentationLayoutAudit }> {
+): Promise<{
+  base64: string;
+  fileName: string;
+  sizeBytes: number;
+  layoutAudit: PresentationLayoutAudit;
+  reconstructionTraces?: ReconstructedSlideTrace[];
+}> {
   const activePreset = opts?.designPreset || getBuiltInDesignPreset(plan.designPresetId);
   const activeCover: CoverArchetypeId =
     opts?.coverArchetype || plan.coverArchetype || activePreset.defaultCoverArchetype;
   applyDesignPresetToExporterTheme(activePreset);
 
+  const refProfile = opts?.referenceProfile || activePreset.referenceProfile;
+  const fidelityMode: DesignReferenceFidelityMode = opts?.referenceFidelity || refProfile?.referenceFidelity || 'high';
+  const useHighFidelityRef = Boolean(refProfile && refProfile.layoutPatterns.length > 0);
+
   const layoutKind = opts?.layout === 'a4' ? 'a4' : '16x9';
-  const canvas = getCanvasMetrics(layoutKind);
+  const baseCanvas = getCanvasMetrics(layoutKind);
+  const canvas: CanvasMetrics =
+    useHighFidelityRef && refProfile && fidelityMode === 'high'
+      ? {
+          ...baseCanvas,
+          layoutName: 'CW_REF_CLONE_CUSTOM',
+          width: refProfile.slideDimensions.widthIn,
+          height: refProfile.slideDimensions.heightIn,
+          contentW: Number((refProfile.slideDimensions.widthIn - baseCanvas.contentX * 2).toFixed(3)),
+          footerY: Number((refProfile.slideDimensions.heightIn - 0.42).toFixed(3)),
+          bodyBottomY: Number((refProfile.slideDimensions.heightIn - 0.6).toFixed(3)),
+        }
+      : baseCanvas;
 
   const pptx = new PptxGenJS();
   pptx.defineLayout({ name: canvas.layoutName, width: canvas.width, height: canvas.height });
@@ -1621,12 +1708,63 @@ export async function buildPptxFromPlan(
   const trackIcon = (ic: TrackedIconElement) => {
     trackedIcons.push(ic);
   };
+  const reconstructionTraces: ReconstructedSlideTrace[] = [];
+  const usedRefAssets = new Set<string>();
+  const plannedMatchBySlide = new Map<number, ReturnType<typeof planReferenceMatches>[number]>();
+  if (useHighFidelityRef && refProfile) {
+    const themeCheck = detectThemeMismatch(refProfile, plan);
+    const hasCompatibleImages =
+      !themeCheck.mismatch &&
+      refProfile.visualAssets.some((a) => a.attribution.reusableByDefault && a.assetCategory !== 'logo');
+    for (const m of planReferenceMatches(plan, refProfile, { imageAssetAvailable: hasCompatibleImages })) {
+      plannedMatchBySlide.set(m.slideNumber, m);
+    }
+  }
 
-  for (const spec of plan.slides) {
+  for (let sIdx = 0; sIdx < plan.slides.length; sIdx++) {
+    const spec = plan.slides[sIdx];
     const slide = pptx.addSlide();
     const track = (el: Omit<TrackedSlideElement, 'slideNumber'>) => {
       trackedElements.push({ slideNumber: spec.slideNumber, ...el });
     };
+
+    if (useHighFidelityRef && refProfile) {
+      if (spec.slideNumber === 1) {
+        reconstructionTraces.push(
+          reconstructCoverFromReference({
+            pptx,
+            slide,
+            spec,
+            plan,
+            profile: refProfile,
+            slideW: canvas.width,
+            slideH: canvas.height,
+            track,
+            usedAssetIds: usedRefAssets,
+          }),
+        );
+        stampCompanyLogoOnSlide(pptx, slide, true, canvas, opts?.companyLogo);
+        continue;
+      }
+      reconstructionTraces.push(
+        reconstructContentSlideFromReference({
+          pptx,
+          slide,
+          spec,
+          plan,
+          profile: refProfile,
+          fidelityMode,
+          canvas,
+          slideIndex: sIdx,
+          totalSlides,
+          track,
+          usedAssetIds: usedRefAssets,
+          plannedMatch: plannedMatchBySlide.get(spec.slideNumber),
+        }),
+      );
+      stampCompanyLogoOnSlide(pptx, slide, false, canvas, opts?.companyLogo);
+      continue;
+    }
 
     if (spec.layout === 'title' && spec.slideNumber === 1) {
       renderCoverSlide({
@@ -1639,6 +1777,7 @@ export async function buildPptxFromPlan(
         canvas,
         track,
       });
+      stampCompanyLogoOnSlide(pptx, slide, true, canvas, opts?.companyLogo);
       continue;
     }
 
@@ -1703,11 +1842,23 @@ export async function buildPptxFromPlan(
     } else {
       renderBulletsContent(pptx, slide, spec, bodyStartY, plan.language, canvas, track);
     }
+    stampCompanyLogoOnSlide(pptx, slide, false, canvas, opts?.companyLogo);
   }
 
   const layoutAudit = validateSlideLayoutBounds(trackedElements, canvas, trackedIcons);
-  const base64 = (await pptx.write({ outputType: 'base64' })) as string;
+  const rawBase64 = (await pptx.write({ outputType: 'base64' })) as string;
+  const withTransitions = await applySlideTransitionsToPptxBase64(
+    rawBase64,
+    opts?.transition ?? plan.transition,
+  );
+  const base64 = withTransitions.base64;
   const fileName = slugifyFileName(plan.title, opts?.revision ?? 1);
   const sizeBytes = Math.floor((base64.length * 3) / 4);
-  return { base64, fileName, sizeBytes, layoutAudit };
+  return {
+    base64,
+    fileName,
+    sizeBytes,
+    layoutAudit,
+    ...(reconstructionTraces.length > 0 ? { reconstructionTraces } : {}),
+  };
 }

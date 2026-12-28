@@ -331,6 +331,41 @@ export interface StrategicBrief {
   updatedAt: string;
 }
 
+export type ArahkanDeliverableType =
+  | 'strategic_assessment'
+  | 'strategic_recommendation'
+  | 'business_strategy_proposal'
+  | 'work_plan'
+  | 'executive_summary'
+  | 'management_presentation';
+
+export interface ArahkanDeliverableRecord {
+  id: string;
+  type: ArahkanDeliverableType;
+  title: string;
+  version: number;
+  status: 'draft' | 'approved';
+  approvedBy?: string;
+  approvedAt?: string;
+  sourceSessionId: string;
+  sourceApprovedDecisionId?: string;
+  sourceWorkPlanId?: string;
+  sections: StrategicBriefSection[];
+  assumptions: string[];
+  missingInformation: string[];
+  /** Populated when type === 'management_presentation' via existing Presentation Generator */
+  presentation?: {
+    presentationId: string;
+    fileName: string;
+    slideCount: number;
+    revision: number;
+    outputFilePath?: string;
+    pptxBase64?: string;
+  };
+  generatedAt: string;
+  updatedAt: string;
+}
+
 export interface HandoverRecord {
   id: string;
   projectId: string;
@@ -339,6 +374,7 @@ export interface HandoverRecord {
   briefVersion: number;
   confirmedBy: string;
   handedOverAt: string;
+  targetChannel?: 'planning' | 'workflow_agent';
   status: 'active' | 'feedback_received';
 }
 
@@ -360,6 +396,67 @@ export interface ArahkanAuditEvent {
   stage: ArahkanStage;
   actor: 'user' | 'agent' | 'system';
   text: string;
+}
+
+export type WorkPlanType = 'department' | 'project';
+
+export type WorkPlanPeriod =
+  | '30_days'
+  | '60_days'
+  | '90_days'
+  | 'quarterly'
+  | 'semi_annual'
+  | 'annual'
+  | 'custom';
+
+export type WorkPlanApprovalStatus = 'draft' | 'reviewed' | 'approved';
+
+export interface WorkPlanActivity {
+  id: string;
+  name: string;
+  description: string;
+  deliverable: string;
+  timeline: string;
+  milestone?: string;
+  pic: string;
+  resources: string;
+  budgetNote: string;
+  status: ArahkanInfoStatus;
+}
+
+export interface WorkPlanProgram {
+  id: string;
+  title: string;
+  priority: 'High' | 'Medium' | 'Low';
+  objective: string;
+  activities: WorkPlanActivity[];
+  status: ArahkanInfoStatus;
+}
+
+export interface ArahkanWorkPlan {
+  id: string;
+  planType: WorkPlanType;
+  departmentName?: string;
+  period: WorkPlanPeriod;
+  periodLabel: string;
+  title: string;
+  objective: string;
+  strategicPriorities: string[];
+  programs: WorkPlanProgram[];
+  milestones: { name: string; targetTiming: string; status: ArahkanInfoStatus }[];
+  kpis: { name: string; target: string; unit: string; owner: string; status: ArahkanInfoStatus }[];
+  budgetSummary: string;
+  resourceSummary: string;
+  risks: { risk: string; mitigation: string; status: ArahkanInfoStatus }[];
+  assumptions: string[];
+  missingInformation: string[];
+  clarificationQuestions: string[];
+  approvalStatus: WorkPlanApprovalStatus;
+  approvedBy?: string;
+  approvedAt?: string;
+  sourceStrategyId?: string;
+  generatedAt: string;
+  updatedAt: string;
 }
 
 export interface ArahkanSession {
@@ -385,8 +482,12 @@ export interface ArahkanSession {
   facts: ArahkanFactItem[];
   analysis?: SituationAnalysis;
   strategy?: StrategyDevelopmentResult;
+  /** Structured Department or Project Work Plan produced from ARAHKAN strategic direction */
+  workPlan?: ArahkanWorkPlan;
   decisions: StrategicDecision[];
   brief?: StrategicBrief;
+  /** Management deliverables compiled from this session's single source of truth */
+  deliverables?: ArahkanDeliverableRecord[];
   handovers: HandoverRecord[];
   feedbackRefs: FinalReportFeedbackRef[];
   sourceReferences: KnowledgeSourceReference[];

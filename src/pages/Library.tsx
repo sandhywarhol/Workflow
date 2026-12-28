@@ -316,6 +316,7 @@ export function LibraryPage() {
           'Save your team PICs, reusable activity templates, and visual references once — then insert them into any proposal in 1 click.',
           'Simpan data PIC, template tugas, dan referensi visual sekali saja — lalu masukkan ke proposal mana pun dengan 1 klik.',
         )}
+        hideCompanyLogo
       />
 
       <div className="tabs">

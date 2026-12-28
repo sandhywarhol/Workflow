@@ -5,6 +5,12 @@ node_modules/
 dist/
 build-mac/
 backups/
+.backups/
+.pilot-staging/
+
+# Private local company documents & assets
+Company Knowledge/
+Image/Logo PT Mantra Aji Logistik.png
 
 # macOS & editor artifacts
 .DS_Store

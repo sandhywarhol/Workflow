@@ -150,15 +150,37 @@ export function executeStrategicHandover(
       ? `[Approved Strategic Direction] ${selectedOpt.positioningOrDirection}\n\n[Proposed Rationale] ${selectedOpt.strategicRationale}`
       : '',
     rationale: approved.rationale,
-    activities: (withBrief.strategy?.actionPlan || []).map((init) => ({
-      id: uid(),
-      name: init.title,
-      description: `[Proposed Initiative · ${init.priority}] ${init.description} (Budget consideration: ${init.budgetConsideration})`,
-      deliverable: 'NEEDS_CONFIRMATION',
-      pic: 'TBD',
-      startDate: '',
-      dueDate: '',
-    })),
+    activities:
+      withBrief.workPlan?.approvalStatus === 'approved'
+        ? withBrief.workPlan.programs.flatMap((prog) =>
+            prog.activities.map((act) => ({
+              id: uid(),
+              name: `[${prog.title}] ${act.name}`,
+              description: `[${act.status}] ${act.description} (Timeline: ${act.timeline} · Resources: ${act.resources} · Budget: ${act.budgetNote})`,
+              deliverable: act.deliverable || 'NEEDS_CONFIRMATION',
+              pic: act.pic || 'TBD',
+              startDate: '',
+              dueDate: '',
+            })),
+          )
+        : (withBrief.strategy?.actionPlan || []).map((init) => ({
+            id: uid(),
+            name: init.title,
+            description: `[Proposed Initiative · ${init.priority}] ${init.description} (Budget consideration: ${init.budgetConsideration})`,
+            deliverable: 'NEEDS_CONFIRMATION',
+            pic: 'TBD',
+            startDate: '',
+            dueDate: '',
+          })),
+    milestones:
+      withBrief.workPlan?.approvalStatus === 'approved'
+        ? withBrief.workPlan.milestones.map((m) => ({
+            id: uid(),
+            name: m.name,
+            date: '',
+            note: `[${m.status}] Target timing: ${m.targetTiming}`,
+          }))
+        : project.proposal.milestones,
     completed: false,
   };
 
@@ -173,6 +195,20 @@ export function executeStrategicHandover(
         chunkId: r.chunkId,
         headingPath: r.title,
         category: 'ARAHKAN_HANDOVER',
+        score: r.retrievalScore,
+      }));
+  }
+
+  if (session.sourceReferences.length > 0) {
+    project.knowledgeRefs = session.sourceReferences
+      .filter((r) => r.sourceDomain === 'professional')
+      .map((r) => ({
+        docId: r.documentId,
+        docTitle: r.title,
+        sourceFile: r.sourceId || r.documentId,
+        chunkId: r.chunkId,
+        headingPath: r.title,
+        category: 'ARAHKAN_WORKPLAN_HANDOVER',
         score: r.retrievalScore,
       }));
   }
@@ -258,4 +294,193 @@ export function importFinalReportFeedback(session: ArahkanSession, project: Proj
       ...session.auditTrail,
     ],
   };
+}
+
+/**
+ * Validates whether an approved ARAHKAN Department or Project Work Plan is ready
+ * for explicit operational handoff into Workflow Planning / Projects.
+ */
+export function validateWorkPlanHandoverReadiness(session: ArahkanSession): HandoverValidationResult {
+  const errors: string[] = [];
+  if (session.status === 'archived') {
+    errors.push('Cannot hand over an archived session. Reopen the session first.');
+  }
+  const wp = session.workPlan;
+  if (!wp) {
+    errors.push('Generate a Department or Project Work Plan draft first.');
+  } else if (wp.approvalStatus !== 'approved') {
+    errors.push('Explicit user approval of the Work Plan is required before operational handoff.');
+  } else if (session.handovers.some((h) => h.approvedDecisionId === `wp:${wp.id}` && h.status === 'active')) {
+    errors.push('This approved Work Plan has already been handed over to Workflow Planning/Projects.');
+  }
+  return {
+    ready: errors.length === 0,
+    errors,
+    approvedDecisionId: wp ? `wp:${wp.id}` : undefined,
+  };
+}
+
+/**
+ * Transfers an explicitly Approved ARAHKAN Department or Project Work Plan
+ * into an executable Workflow Project draft inside Planning / Projects.
+ */
+export function executeWorkPlanHandover(
+  session: ArahkanSession,
+  actor: { role: 'user'; confirmedBy: string },
+  opts?: { projectName?: string; department?: string; owner?: string },
+): { session: ArahkanSession; project: Project; handover: HandoverRecord } {
+  if (actor.role !== 'user' || !actor.confirmedBy.trim()) {
+    throw new Error('Governance violation: explicit user confirmation is required for Work Plan handoff.');
+  }
+  const validation = validateWorkPlanHandoverReadiness(session);
+  if (!validation.ready) {
+    throw new Error(`Work Plan handover blocked: ${validation.errors.join(' ')}`);
+  }
+
+  const wp = session.workPlan!;
+  const now = new Date().toISOString();
+  const scopeLabel = session.scope?.selectedBrandNames?.length
+    ? session.scope.selectedBrandNames.join(', ')
+    : 'Entire Company Portfolio';
+
+  const projectName = opts?.projectName?.trim() || wp.title;
+  const project = newProject({
+    companyId: session.companyId,
+    arahkanRef: {
+      sessionId: session.id,
+      sessionTitle: session.title,
+      approvedDecisionId: `wp:${wp.id}`,
+      briefVersion: session.brief?.version || 1,
+      handedOverAt: now,
+    },
+    origin: 'assigned',
+    name: projectName,
+    department: opts?.department?.trim() || wp.departmentName || 'Creative & Marketing',
+    owner: opts?.owner?.trim() || 'TBD',
+    description: `[ARAHKAN Approved ${wp.planType === 'department' ? 'Department' : 'Project'} Work Plan · Horizon: ${wp.periodLabel} · Scope: ${scopeLabel}] ${wp.objective}`,
+    priority: 'High',
+    assignedBy: actor.confirmedBy.trim(),
+    referenceBrief: [
+      `Work Plan: ${wp.title} (${wp.planType.toUpperCase()} · ${wp.periodLabel})`,
+      `Objective: ${wp.objective}`,
+      wp.strategicPriorities.length ? `Strategic Priorities:\n- ${wp.strategicPriorities.join('\n- ')}` : '',
+      wp.risks.length ? `Risks & Mitigations:\n- ${wp.risks.map((r) => `${r.risk} (Mitigation: ${r.mitigation})`).join('\n- ')}` : '',
+      wp.assumptions.length ? `Assumptions:\n- ${wp.assumptions.join('\n- ')}` : '',
+      wp.missingInformation.length ? `Missing Information:\n- ${wp.missingInformation.join('\n- ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    opportunity: session.analysis?.situationSummary || session.problemDescription,
+  });
+
+  project.assessment = {
+    ...project.assessment,
+    background: session.analysis?.situationSummary || session.problemDescription,
+    problem: session.analysis?.problemStatement || session.problemDescription,
+    objective: wp.objective,
+    audience: session.analysis?.audienceInsights
+      ? `[${session.analysis.audienceInsights.status}] ${session.analysis.audienceInsights.segments.join(', ')}`
+      : 'NEEDS_CONFIRMATION',
+    outcome: wp.strategicPriorities.join('; '),
+    includedScope: wp.programs.map((p) => `[${p.priority}] ${p.title}: ${p.objective}`).join('\n'),
+    excludedScope: 'NEEDS_CONFIRMATION (confirm exclusions during Planning)',
+    kpis: wp.kpis.map((k) => {
+      const targetStr = String(k.target || '').trim();
+      const numericTarget = Number(targetStr.replace(/[^0-9.-]/g, ''));
+      const hasNum =
+        Number.isFinite(numericTarget) &&
+        /\d/.test(targetStr) &&
+        !/NEEDS_CONFIRMATION|\bTBD\b/i.test(targetStr) &&
+        k.status !== 'needs_confirmation';
+      return {
+        id: uid(),
+        name: k.name,
+        target: hasNum ? numericTarget : (undefined as unknown as number),
+        unit: k.unit || '%',
+        direction: 'higher' as const,
+        kpiGroup: wp.planType === 'department' ? ('operational' as const) : ('marketing' as const),
+        authority: hasNum ? ('ai_recommended' as const) : ('needs_confirmation' as const),
+        method: `Owner: ${k.owner || 'TBD'}`,
+        baseline: 'NEEDS_CONFIRMATION',
+        measurementMethod: `Owner: ${k.owner || 'TBD'}`,
+        dataSource: 'NEEDS_CONFIRMATION',
+      };
+    }),
+    completed: false,
+  };
+
+  project.proposal = {
+    ...project.proposal,
+    approach: `[Approved ARAHKAN ${wp.planType === 'department' ? 'Department' : 'Project'} Work Plan · ${wp.periodLabel}]\n\nPriorities:\n${wp.strategicPriorities.map((p) => `- ${p}`).join('\n')}\n\nBudget Guidance: ${wp.budgetSummary}\nResource Guidance: ${wp.resourceSummary}`,
+    rationale: session.analysis?.interventionRationale || wp.objective,
+    activities: wp.programs.flatMap((prog) =>
+      prog.activities.map((act) => ({
+        id: uid(),
+        name: `[${prog.title}] ${act.name}`,
+        description: `[${act.status}] ${act.description} (Timeline: ${act.timeline} · Resources: ${act.resources} · Budget: ${act.budgetNote})`,
+        deliverable: act.deliverable || 'NEEDS_CONFIRMATION',
+        pic: act.pic || 'TBD',
+        startDate: '',
+        dueDate: '',
+      })),
+    ),
+    milestones: wp.milestones.map((m) => ({
+      id: uid(),
+      name: m.name,
+      date: '',
+      note: `[${m.status}] Target timing: ${m.targetTiming}`,
+    })),
+    completed: false,
+  };
+
+  if (session.sourceReferences.length > 0) {
+    project.knowledgeRefs = session.sourceReferences
+      .filter((r) => r.sourceDomain === 'professional')
+      .map((r) => ({
+        docId: r.documentId,
+        docTitle: r.title,
+        sourceFile: r.sourceId || r.documentId,
+        chunkId: r.chunkId,
+        headingPath: r.title,
+        category: 'ARAHKAN_WORKPLAN_HANDOVER',
+        score: r.retrievalScore,
+      }));
+  }
+
+  project.history.unshift({
+    id: uid(),
+    ts: now,
+    text: {
+      en: `Draft created via ARAHKAN Work Plan Handoff ("${wp.title}", ${wp.periodLabel})`,
+      id: `Draft dibuat melalui Handoff Work Plan ARAHKAN ("${wp.title}", ${wp.periodLabel})`,
+    },
+  });
+
+  const handover: HandoverRecord = {
+    id: uid(),
+    projectId: project.id,
+    projectName: project.name,
+    approvedDecisionId: `wp:${wp.id}`,
+    briefVersion: session.brief?.version || 1,
+    confirmedBy: actor.confirmedBy.trim(),
+    handedOverAt: now,
+    status: 'active',
+  };
+
+  const updatedSession: ArahkanSession = {
+    ...session,
+    currentStage: 'N_navigate',
+    updatedAt: now,
+    handovers: [handover, ...session.handovers],
+    auditTrail: [
+      createAuditEvent(
+        'N_navigate',
+        'user',
+        `Approved Work Plan "${wp.title}" handed over by ${actor.confirmedBy.trim()} -> Workflow Project "${project.name}" (${project.id})`,
+      ),
+      ...session.auditTrail,
+    ],
+  };
+
+  return { session: updatedSession, project, handover };
 }

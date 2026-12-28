@@ -21,7 +21,7 @@ export interface CompanyRetrievalOptions {
   companyId?: string;
   query: string;
   companyKnowledge?: CompanyKnowledgeState;
-  /** Filter by verification statuses (defaults to ['verified', 'needs_review', 'proposed']; archived excluded by default) */
+  /** Filter by verification statuses (defaults to ['verified', 'needs_review', 'proposed']; archived & superseded excluded by default unless historical query) */
   allowedStatuses?: CompanyVerificationStatus[];
   /** Optional filter by brandId */
   brandId?: string;
@@ -29,6 +29,37 @@ export interface CompanyRetrievalOptions {
   entityTypes?: CompanyEntityType[];
   /** Maximum returned hits (default 6) */
   topK?: number;
+  /** Reference date YYYY-MM-DD for temporal validity checks (defaults to today) */
+  asOfDate?: string;
+  /** Explicitly include superseded/historical versions in retrieval */
+  includeHistorical?: boolean;
+  /** Explicitly include future-effective records (effectiveDate > asOfDate) */
+  includeFuture?: boolean;
+}
+
+const HISTORICAL_QUERY_RE =
+  /\b(historical|history|previous|previously|formerly|prior|superseded|archived|old\s+version|last\s+year|lama|sebelumnya|dulu|riwayat|historis|versi\s+lama|tahun\s+lalu)\b/i;
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function extractQueryYears(query: string): number[] {
+  const matches = String(query || '').match(/\b(19\d{2}|20\d{2})\b/g);
+  return matches ? matches.map((y) => Number(y)).filter(Number.isFinite) : [];
+}
+
+function isHistoricalQueryIntent(query: string, asOfDate: string): boolean {
+  if (HISTORICAL_QUERY_RE.test(query)) return true;
+  const currentYear = Number(asOfDate.slice(0, 4));
+  const years = extractQueryYears(query);
+  return years.some((y) => y < currentYear);
+}
+
+function queryMentionsFutureYear(query: string, effectiveDate: string): boolean {
+  const effYear = Number(effectiveDate.slice(0, 4));
+  if (!Number.isFinite(effYear)) return false;
+  return extractQueryYears(query).includes(effYear);
 }
 
 export interface CompanyRetrievalResult {
@@ -140,12 +171,28 @@ export function detectCompanyConflicts(
     }
   }
 
+  // 3. Pending verified-record update candidates (Phase A1/A3)
+  for (const cand of scoped.pendingUpdates || []) {
+    if (cand.status !== 'pending' && cand.status !== 'deferred') continue;
+    conflicts.push({
+      id: `conflict-upd-${cand.id}`,
+      domain: 'company',
+      companyId,
+      topic: `Pending Verified Update: ${cand.targetTitle}`,
+      description: cand.reason,
+      sourceIds: [cand.targetEntityId, cand.incomingDocumentId || cand.id].filter(Boolean),
+      severity: cand.temporalRelation === 'older' ? 'warning' : 'critical',
+    });
+  }
+
   return conflicts;
 }
 
 /**
  * Deterministic, strictly company-scoped BM25 retrieval over Company Knowledge.
  * Returns empty hits when companyId is absent or no company records exist.
+ * Enforces temporal validity: excludes superseded & future-effective records by default,
+ * while enabling historical queries to retrieve superseded/historical records.
  */
 export function retrieveCompanyKnowledge(opts: CompanyRetrievalOptions): CompanyRetrievalResult {
   const companyId = (opts.companyId || '').trim() || undefined;
@@ -160,9 +207,16 @@ export function retrieveCompanyKnowledge(opts: CompanyRetrievalOptions): Company
     return { companyId, hits: [], conflicts, totalScopedChunks: 0, filteredOutCount: 0 };
   }
 
-  const allowedStatuses = new Set<CompanyVerificationStatus>(
-    opts.allowedStatuses ?? ['verified', 'needs_review', 'proposed'],
-  );
+  const asOfDate = (opts.asOfDate || '').trim() || todayIsoDate();
+  const historicalMode = Boolean(opts.includeHistorical) || isHistoricalQueryIntent(opts.query, asOfDate);
+
+  const baseStatuses: CompanyVerificationStatus[] = opts.allowedStatuses
+    ? [...opts.allowedStatuses]
+    : ['verified', 'needs_review', 'proposed'];
+  if (historicalMode && !baseStatuses.includes('superseded')) {
+    baseStatuses.push('superseded');
+  }
+  const allowedStatuses = new Set<CompanyVerificationStatus>(baseStatuses);
   const allowedEntityTypes = opts.entityTypes?.length ? new Set(opts.entityTypes) : undefined;
 
   let filteredOutCount = 0;
@@ -171,6 +225,12 @@ export function retrieveCompanyKnowledge(opts: CompanyRetrievalOptions): Company
     // Hard company isolation guard
     if (ch.companyId !== companyId) continue;
     if (!allowedStatuses.has(ch.status)) {
+      filteredOutCount += 1;
+      continue;
+    }
+    // Temporal guard: future-effective facts must NOT be presented as currently effective before their effectiveDate
+    const effDate = ch.effectiveDate || ch.validFrom;
+    if (effDate && effDate > asOfDate && !opts.includeFuture && !queryMentionsFutureYear(opts.query, effDate)) {
       filteredOutCount += 1;
       continue;
     }
@@ -235,15 +295,35 @@ export function retrieveCompanyKnowledge(opts: CompanyRetrievalOptions): Company
 
     if (score <= 0) continue;
 
-    // Verified company facts receive gentle priority over unverified/proposed records (never altering status)
-    const statusWeight = ch.status === 'verified' ? 1.15 : ch.status === 'needs_review' ? 0.85 : 0.75;
-    const finalScore = Math.round(score * statusWeight * 1000) / 1000;
+    // Verified currently-valid company facts receive priority over unverified/proposed/superseded records
+    // (never using upload timestamp alone as authority ranking)
+    const statusWeight =
+      ch.status === 'verified'
+        ? 1.15
+        : ch.status === 'needs_review'
+          ? 0.85
+          : ch.status === 'superseded'
+            ? historicalMode
+              ? 0.9
+              : 0.4
+            : 0.75;
+    const effDate = ch.effectiveDate || ch.validFrom;
+    const isFutureEffective = Boolean(effDate && effDate > asOfDate);
+    const temporalWeight = isFutureEffective ? 0.65 : !effDate ? 0.95 : 1.0;
+    const finalScore = Math.round(score * statusWeight * temporalWeight * 1000) / 1000;
 
     const dedupKey = `${ch.companyId}|${ch.parentEntityId}|${ch.chunkIndex}`;
     if (seenKeys.has(dedupKey)) continue;
     seenKeys.add(dedupKey);
 
     const perfRec = ch.parentEntityType === 'performance_record' ? perfById.get(ch.parentEntityId) : undefined;
+    const temporalTag = isFutureEffective
+      ? `[FUTURE-EFFECTIVE: ${effDate} — not yet active as of ${asOfDate}] `
+      : ch.status === 'superseded'
+        ? `[SUPERSEDED / HISTORICAL${ch.validTo ? ` — valid until ${ch.validTo}` : ''}] `
+        : !effDate && ch.parentEntityType !== 'performance_record'
+          ? `[EFFECTIVE DATE: UNKNOWN] `
+          : '';
     scored.push({
       sourceDomain: 'company',
       companyId: ch.companyId,
@@ -252,14 +332,18 @@ export function retrieveCompanyKnowledge(opts: CompanyRetrievalOptions): Company
       parentEntityId: ch.parentEntityId,
       chunkId: ch.id,
       title: ch.title,
-      relevantContent: ch.content,
+      relevantContent: `${temporalTag}${ch.content}`,
       verificationStatus: ch.status,
       confidence: ch.confidence,
       retrievalScore: finalScore,
       entityType: ch.parentEntityType,
-      isHistoricalFact: Boolean(perfRec && !perfRec.isEstimate && perfRec.verificationStatus === 'verified'),
-      periodStart: perfRec?.periodStart,
-      periodEnd: perfRec?.periodEnd,
+      isHistoricalFact: Boolean(
+        ch.status === 'superseded' ||
+          ch.isHistorical ||
+          (perfRec && !perfRec.isEstimate && perfRec.verificationStatus === 'verified'),
+      ),
+      periodStart: perfRec?.periodStart || ch.validFrom || ch.effectiveDate,
+      periodEnd: perfRec?.periodEnd || ch.validTo,
     });
   }
 

@@ -13,8 +13,8 @@
   --text: #1d1d1f;
   --charcoal: #1d1d1f;
   --black: #0a0a0c;
-  --muted: #5e6066;
-  --faint: #86868b;
+  --muted: #55575e;
+  --faint: #595b62;
   --lime: #1f8a65;
   --green-soft: rgba(31, 138, 101, 0.14);
   --green-text: #125c42;
@@ -163,20 +163,25 @@ strong {
   gap: 16px;
 }
 
+.grid > *,
+.stack > * {
+  min-width: 0;
+}
+
 .g2 {
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .g3 {
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .g4 {
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .g5 {
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .span2 {
@@ -353,6 +358,9 @@ strong {
   bottom: 0;
   left: 64px;
   z-index: 60;
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.96);
 }
 
 .rail-btn {
@@ -1498,6 +1506,9 @@ print {
   padding: 20px;
   box-shadow: var(--shadow-3d);
   transition: box-shadow .22s ease, transform .22s ease;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .card-head {
@@ -1519,6 +1530,9 @@ print {
   padding: 15px;
   background: var(--well);
   box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 
 .stat {
@@ -1696,7 +1710,7 @@ fieldset {
 }
 
 .btn:disabled {
-  opacity: .45;
+  opacity: .66;
   cursor: not-allowed;
   transform: none;
 }
@@ -1735,7 +1749,7 @@ fieldset {
 }
 
 .danger-text {
-  color: var(--terra) !important;
+  color: #b93818 !important;
 }
 
 .radio-cards {
@@ -1845,6 +1859,9 @@ fieldset {
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   background: rgba(235, 237, 242, 0.85);
   color: #3a3a3c;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 1px 3px rgba(15, 23, 42, 0.06);
@@ -1982,12 +1999,16 @@ fieldset {
   color: var(--faint);
   padding: 9px 10px;
   border-bottom: 1px solid var(--line-dark);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .table td {
   padding: 11px 10px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.05);
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .table tr:last-child td {
@@ -2000,7 +2021,10 @@ fieldset {
 }
 
 .table-wrap {
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .ticks {
@@ -3385,6 +3409,8 @@ fieldset {
 
 .doc table {
   width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
 }
 
@@ -3398,11 +3424,29 @@ fieldset {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   text-align: right;
-  min-width: 96px;
+  min-width: 64px;
 }
 
+.doc table th,
 .doc table td {
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.doc-box,
+.doc-kpi,
+.doc-summary-box,
+.doc-card,
+.doc p,
+.doc li,
+.doc h1,
+.doc h2,
+.doc h3,
+.doc h4 {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .doc-total-row {
@@ -3652,9 +3696,11 @@ fieldset {
 
 .doc table {
   width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 9.6pt;
+  font-size: 9.4pt;
   margin: 8px 0;
   border: 1px solid #e3e6ec;
   border-radius: 8px;
@@ -3664,19 +3710,23 @@ fieldset {
 .doc th {
   background: #f4f6f8;
   text-align: left;
-  padding: 7px 10px;
+  padding: 7px 8px;
   border-bottom: 1px solid #dfe3ea;
-  font-size: 8.2pt;
+  font-size: 8pt;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: .05em;
+  letter-spacing: .04em;
   color: #555a63;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .doc td {
-  padding: 8px 10px;
+  padding: 7px 8px;
   border-bottom: 1px solid #eef0f4;
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .doc tbody tr:last-child td {
@@ -4303,8 +4353,8 @@ fieldset {
   --text: #1d1d1f;
   --charcoal: #1d1d1f;
   --black: #0a0a0c;
-  --muted: #5e6066;
-  --faint: #86868b;
+  --muted: #55575e;
+  --faint: #595b62;
   --line-dark: rgba(15, 23, 42, 0.08);
   background: linear-gradient(160deg, #f7f9fc 0%, #eef2f7 100%);
   color: #1d1d1f;
@@ -5469,8 +5519,8 @@ fieldset {
   --text: #1d1d1f;
   --charcoal: #1d1d1f;
   --black: #0a0a0c;
-  --muted: #5e6066;
-  --faint: #86868b;
+  --muted: #55575e;
+  --faint: #595b62;
   --line-dark: rgba(15, 23, 42, 0.08);
   color: #1d1d1f;
 }
@@ -7044,5 +7094,51 @@ fieldset {
   .ux-spark-anim {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+
+/* ---------------- UI Consistency & Responsive Dossier Layout Hardening ---------------- */
+.dossier-reader-grid {
+  display: grid;
+  grid-template-columns: clamp(195px, 22%, 245px) minmax(280px, 1fr) clamp(245px, 28%, 335px);
+  min-height: 540px;
+  max-height: 76vh;
+}
+
+.dossier-proposals-grid {
+  display: grid;
+  grid-template-columns: clamp(220px, 28%, 280px) minmax(0, 1fr);
+  min-height: 480px;
+}
+
+.dossier-audit-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.ck-doc-filename {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+@media (max-width: 1180px) {
+  .dossier-reader-grid {
+    grid-template-columns: 215px minmax(0, 1fr);
+    max-height: none;
+  }
+  .dossier-reader-grid > aside[data-testid="dossier-citation-inspector"] {
+    grid-column: 1 / -1;
+    border-left: none !important;
+    border-top: 1px solid #E5E7EB;
+  }
+}
+
+@media (max-width: 1080px) {
+  .dossier-proposals-grid,
+  .dossier-audit-grid {
+    grid-template-columns: 1fr;
   }
 }

@@ -20,8 +20,10 @@ import { resolveActiveDesignPreset } from './designPresets';
 import { loadDesignPresetStore } from './designPresetStore';
 import { attachWorkspaceVisualAssetsToPlan } from './visualAssetService';
 import { runPresentationQualityControl } from './qualityControl';
+import { runDesignReferenceFidelityQc } from './designFidelityQc';
 import { validateAndSanitizePresentationPlan } from './validator';
-import { buildPptxFromPlan } from './pptxExporter';
+import { buildPptxFromPlan, type CompanyLogoPptxAsset } from './pptxExporter';
+import { getCompanyLogoDataUrlWithMeta } from '../../companyLogos/logoStorage';
 import {
   getLatestPresentationForSession,
   loadPresentationsState,
@@ -236,12 +238,33 @@ export async function generateOrRevisePresentation(
   const caller = params.llmCall ?? defaultLlmCaller;
   const storeState = params.skipPersist ? undefined : await loadPresentationsState();
   const ws = params.workspace;
-  const existing =
+  const activeCompanyScope = ws
+    ? ws.companyId || ws.selectedCompanyId || params.companyId
+    : params.companyId;
+  const scopedActiveProject =
+    params.activeProject &&
+    (!activeCompanyScope ||
+      !params.activeProject.companyId ||
+      params.activeProject.companyId === activeCompanyScope)
+      ? params.activeProject
+      : null;
+
+  const candidateExisting =
     params.existingPresentation ??
-    (ws && storeState
-      ? storeState.presentations.find((p) => p.id === ws.latestPresentationId || p.id === ws.presentationId)
-      : undefined) ??
-    (storeState ? getLatestPresentationForSession(storeState, params.sessionId) : undefined);
+    (ws
+      ? storeState?.presentations.find(
+          (p) => p.id === ws.latestPresentationId || p.id === ws.presentationId,
+        )
+      : storeState
+        ? getLatestPresentationForSession(storeState, params.sessionId, activeCompanyScope)
+        : undefined);
+  const existing =
+    candidateExisting &&
+    (!activeCompanyScope ||
+      !candidateExisting.companyId ||
+      candidateExisting.companyId === activeCompanyScope)
+      ? candidateExisting
+      : undefined;
 
   const intentInfo = detectPresentationIntent(params.instruction, Boolean(existing));
   const isRevision = Boolean(existing && (ws ? ws.latestRevision > 0 : intentInfo.isRevision));
@@ -252,11 +275,15 @@ export async function generateOrRevisePresentation(
         isRevision && existing ? existing.language : params.appLang,
       );
 
-  // 1. Assemble Source Manifest (strictly isolated to workspace when `ws` is provided!)
+  // 1. Assemble Source Manifest (strictly isolated to workspace & active company!)
   const sourceBundle = await assemblePresentationSourceManifest({
     instruction: params.instruction,
-    companyId: ws ? (ws.includeCompanyKnowledge ? ws.selectedCompanyId : undefined) : params.companyId,
-    activeProject: ws ? (ws.selectedProjectId && params.activeProject?.id === ws.selectedProjectId ? params.activeProject : null) : params.activeProject,
+    companyId: ws ? (ws.includeCompanyKnowledge ? ws.selectedCompanyId || ws.companyId : undefined) : activeCompanyScope,
+    activeProject: ws
+      ? ws.selectedProjectId && scopedActiveProject?.id === ws.selectedProjectId
+        ? scopedActiveProject
+        : null
+      : scopedActiveProject,
     companyKnowledge: ws ? (ws.includeCompanyKnowledge ? params.companyKnowledge : undefined) : params.companyKnowledge,
     professionalDocs: params.professionalDocs,
     professionalChunks: params.professionalChunks,
@@ -403,12 +430,39 @@ export async function generateOrRevisePresentation(
     validation.warnings.push(...assetAttached.warnings);
   }
 
-  // 4. Generate real, editable PowerPoint (.pptx) via PptxGenJS + deterministic layout bounds audit
+  // 4. Generate real, editable PowerPoint (.pptx) via PptxGenJS + High-Fidelity Reference Reconstruction (when active)
+  if (ws?.transition) {
+    finalPlan.transition = ws.transition;
+  }
   const nextRevision = isRevision && existing ? existing.revision + 1 : 1;
+  const activeRefProfile = ws?.designReference?.profile || resolvedDesign.preset.referenceProfile;
+  const activeRefFidelity = ws?.referenceFidelity || activeRefProfile?.referenceFidelity || 'high';
+
+  const logoCompanyId = ws?.companyId || ws?.selectedCompanyId || params.companyId;
+  let companyLogo: CompanyLogoPptxAsset | undefined;
+  if (logoCompanyId) {
+    try {
+      const logoAsset = await getCompanyLogoDataUrlWithMeta(logoCompanyId);
+      if (logoAsset?.dataUrl) {
+        companyLogo = {
+          dataUrl: logoAsset.dataUrl,
+          width: logoAsset.width,
+          height: logoAsset.height,
+        };
+      }
+    } catch {
+      // Non-fatal: deck still builds cleanly without company logo
+    }
+  }
+
   const initialBuilt = await buildPptxFromPlan(finalPlan, {
     revision: nextRevision,
     designPreset: resolvedDesign.preset,
     coverArchetype: resolvedDesign.coverArchetype,
+    referenceProfile: activeRefProfile,
+    referenceFidelity: activeRefFidelity,
+    transition: ws?.transition,
+    companyLogo,
   });
 
   // 4b. Automated Quality Control Pipeline (bounded max 2 passes, fact-preserving)
@@ -419,6 +473,9 @@ export async function generateOrRevisePresentation(
     revision: nextRevision,
     designPreset: resolvedDesign.preset,
     coverArchetype: resolvedDesign.coverArchetype,
+    referenceProfile: activeRefProfile,
+    referenceFidelity: activeRefFidelity,
+    companyLogo,
   });
   const checkedPlan = qc.plan;
   const built = qc.built;
@@ -429,6 +486,19 @@ export async function generateOrRevisePresentation(
       `Layout bounds audit detected ${built.layoutAudit.violations.length} violation(s).`,
     );
   }
+
+  // 4c. Dedicated Design Reference Fidelity QC (when a Design Reference Profile was used)
+  const designFidelityReport = activeRefProfile
+    ? await runDesignReferenceFidelityQc({
+        pptxBase64: built.base64,
+        profile: activeRefProfile,
+        fidelityMode: activeRefFidelity,
+        traces: built.reconstructionTraces || [],
+        layoutAudit: built.layoutAudit,
+        referenceTextFingerprints: ws?.designReference?.referenceTextFingerprints,
+        newSourceText: sourceBundle.promptContextBlock,
+      })
+    : undefined;
 
   // 5. Save locally via Electron IPC (version-safe, never overwrites previous revision)
   let outputFilePath: string | undefined;
@@ -457,8 +527,10 @@ export async function generateOrRevisePresentation(
     description: plan.mainNarrative || plan.objective,
     createdAt: isRevision && existing ? existing.createdAt : now,
     updatedAt: now,
-    companyId: ws ? (ws.includeCompanyKnowledge ? ws.selectedCompanyId : undefined) : params.activeProject?.companyId ?? params.companyId,
-    projectId: ws ? ws.selectedProjectId : params.activeProject?.id,
+    companyId: ws
+      ? ws.companyId || ws.selectedCompanyId || params.companyId
+      : activeCompanyScope ?? scopedActiveProject?.companyId,
+    projectId: ws ? (scopedActiveProject?.id ?? ws.selectedProjectId) : scopedActiveProject?.id,
     sessionId: params.sessionId,
     language: plan.language,
     status: 'generated',
@@ -477,6 +549,7 @@ export async function generateOrRevisePresentation(
     coverArchetype: resolvedDesign.coverArchetype,
     designReferenceName: ws?.designReference?.fileName,
     qualityReport,
+    designFidelityReport,
     plan: checkedPlan,
     previousVersions: isRevision && existing ? existing.previousVersions : [],
     validation,

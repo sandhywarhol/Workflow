@@ -108,20 +108,22 @@ export function KpiEvaluation({ p, ro }: { p: Project; ro: boolean }) {
       </Card>
       {p.kpiTargetHistory.length > 0 && (
         <Card title={tr('Target Revision History', 'Riwayat Revisi Target')}>
-          <table className="table">
-            <tbody>
-              {p.kpiTargetHistory.map((h) => (
-                <tr key={h.id}>
-                  <td>{fmtDateTime(h.ts, lang)}</td>
-                  <td>{h.kpiName}</td>
-                  <td>
-                    {h.oldTarget} → {h.newTarget}
-                  </td>
-                  <td>{h.reason}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table className="table">
+              <tbody>
+                {p.kpiTargetHistory.map((h) => (
+                  <tr key={h.id}>
+                    <td>{fmtDateTime(h.ts, lang)}</td>
+                    <td>{h.kpiName}</td>
+                    <td>
+                      {h.oldTarget} → {h.newTarget}
+                    </td>
+                    <td>{h.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </Card>
       )}
     </div>
@@ -156,7 +158,8 @@ export function FinalBudgetSummary({ p, ro }: { p: Project; ro: boolean }) {
         <ProgressBar value={fb.utilization} tone={fb.variance < 0 ? 'terra' : 'teal'} />
       </Card>
       <Card title={tr('Budget Plan vs Actual', 'Rencana vs Realisasi')}>
-        <table className="table">
+        <div className="table-wrap">
+          <table className="table">
           <thead>
             <tr>
               <th>{tr('Category', 'Kategori')}</th>
@@ -176,8 +179,9 @@ export function FinalBudgetSummary({ p, ro }: { p: Project; ro: boolean }) {
                 </td>
               </tr>
             ))}
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+        </div>
       </Card>
       <Card title={tr('Evaluation Notes', 'Catatan Evaluasi')}>
         <fieldset disabled={ro}>

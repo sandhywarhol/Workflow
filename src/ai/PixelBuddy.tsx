@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useT } from '../store';
+import type { AgentUxPhase } from '../types';
+import { SpriteCharacter } from './characters/SpriteCharacter';
+import { workflowAgentAction } from './characters/characterController';
 
 export type BuddyMood = 'idle' | 'thinking' | 'talking' | 'happy';
 
@@ -7,10 +10,13 @@ export function PixelBuddy({
   mood = 'idle',
   bubbleText,
   onPoke,
+  uxPhase,
 }: {
   mood?: BuddyMood;
   bubbleText?: string;
   onPoke?: () => void;
+  /** Real Workflow Agent execution phase (presentation only). */
+  uxPhase?: AgentUxPhase;
 }) {
   const { tr } = useT();
   const [poked, setPoked] = useState(false);
@@ -30,6 +36,8 @@ export function PixelBuddy({
   }, [poked]);
 
   const effectiveMood: BuddyMood = poked ? 'talking' : mood;
+
+  const spriteAction = poked ? 'working' : workflowAgentAction(effectiveMood, uxPhase);
   const shownText = bubbleText || idleTips[tipIdx];
 
   const handleClick = () => {
@@ -47,7 +55,16 @@ export function PixelBuddy({
         title={tr('Click me!', 'Klik aku!')}
         aria-label="Workflow AI Pixel Buddy"
       >
-        {/* Crisp 20x20 Pixel Art Creative Bot */}
+        <SpriteCharacter
+          characterId="c3_poporing"
+          action={spriteAction}
+          scale={1}
+          maxWidth={62}
+          maxHeight={62}
+          allowIdleVariety
+          testId="workflow-agent-sprite"
+          fallback={
+        /* Crisp 20x20 Pixel Art Creative Bot */
         <svg
           className="px-sprite"
           viewBox="0 0 20 20"
@@ -139,6 +156,8 @@ export function PixelBuddy({
             <rect x="11" y="17" width="2" height="1" fill="#181c24" />
           </g>
         </svg>
+          }
+        />
       </button>
 
       {/* Pixel Speech Bubble */}

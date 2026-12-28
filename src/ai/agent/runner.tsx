@@ -1,5 +1,6 @@
 import { ReactNode, createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { uid, useStore, useT, useWorkspace } from '../../store';
+import { getFinalApprovalSummary } from '../finalApproval/finalApprovalEngine';
 import { useToast } from '../../ui';
 import { AgentMessage, AgentSession, AgentTaskStep, AgentUxPhase } from '../../types';
 import { resolveAiSettings } from '../service';
@@ -33,6 +34,9 @@ interface AgentRunnerContextValue {
   bindProjectToSession: (projectId: string) => void;
   sendInstruction: (overrideText?: string) => Promise<void>;
   stopAgent: () => void;
+  pendingFinalApprovalProjectId: string | null;
+  openFinalApprovalPrompt: (projectId: string) => void;
+  dismissFinalApprovalPrompt: () => void;
 }
 
 const AgentRunnerCtx = createContext<AgentRunnerContextValue | null>(null);
@@ -54,6 +58,7 @@ export function AgentRunnerProvider({ children }: { children: ReactNode }) {
   const [liveFeedback, setLiveFeedback] = useState<ParsedUserFeedback | null>(null);
   const [speaking, setSpeaking] = useState(false);
   const [buddyLine, setBuddyLine] = useState<string | undefined>(undefined);
+  const [pendingFinalApprovalProjectId, setPendingFinalApprovalProjectId] = useState<string | null>(null);
 
   const speakTimerRef = useRef<number | null>(null);
   const cancelRef = useRef<(() => void) | null>(null);
@@ -313,6 +318,7 @@ export function AgentRunnerProvider({ children }: { children: ReactNode }) {
           activeProjectId: currentProjId,
           activeCompanyId: wsSnap.activeCompanyId || undefined,
           projects: snap.projects,
+          storyboards: snap.storyboards || [],
           knowledgeDocs: snap.knowledgeDocs || [],
           knowledgeChunks: snap.knowledgeChunks || [],
           companyKnowledge,
@@ -389,6 +395,19 @@ export function AgentRunnerProvider({ children }: { children: ReactNode }) {
           );
         }
 
+        // Trigger centralized Final Approval Review once after Workflow Agent completes a project mutation
+        // (never per section, and never show an empty popup when 0 items need action)
+        const mutatedProjectId = result.projectId || currentProjId;
+        if (projectMutated && msgPersist.ok && mutatedProjectId) {
+          const latestProj = (msgPersist.state.projects || []).find((x) => x.id === mutatedProjectId);
+          if (latestProj) {
+            const faSummary = getFinalApprovalSummary(latestProj);
+            if (!faSummary.isFinal && faSummary.pendingCount > 0) {
+              setPendingFinalApprovalProjectId(latestProj.id);
+            }
+          }
+        }
+
         // Notify user if they navigated to another tab while the agent finished
         const onAssistantRoute = window.location.hash.startsWith('#/assistant');
         if (!onAssistantRoute) {
@@ -456,6 +475,14 @@ export function AgentRunnerProvider({ children }: { children: ReactNode }) {
     toast(tr('Stopping Workflow Agent…', 'Menghentikan Workflow Agent…'));
   }, [toast, tr]);
 
+  const openFinalApprovalPrompt = useCallback((projectId: string) => {
+    setPendingFinalApprovalProjectId(projectId);
+  }, []);
+
+  const dismissFinalApprovalPrompt = useCallback(() => {
+    setPendingFinalApprovalProjectId(null);
+  }, []);
+
   return (
     <AgentRunnerCtx.Provider
       value={{
@@ -479,6 +506,9 @@ export function AgentRunnerProvider({ children }: { children: ReactNode }) {
         bindProjectToSession,
         sendInstruction,
         stopAgent,
+        pendingFinalApprovalProjectId,
+        openFinalApprovalPrompt,
+        dismissFinalApprovalPrompt,
       }}
     >
       {children}

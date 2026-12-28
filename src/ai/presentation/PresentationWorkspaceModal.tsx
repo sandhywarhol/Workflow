@@ -1,4 +1,5 @@
 import { DragEvent, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useStore, useT, useWorkspace } from '../../store';
 import { Badge, useToast } from '../../ui';
 import { resolveAiSettings } from '../service';
@@ -10,6 +11,7 @@ import {
   createCustomDesignPreset,
   createPresentationWorkspace,
   deleteCustomDesignPreset,
+  filterWorkspacesByCompany,
   generateOrRevisePresentation,
   loadDesignPresetStore,
   loadPresentationsState,
@@ -18,12 +20,16 @@ import {
   saveDesignPresetStore,
   savePresentationsState,
   upsertPresentationWorkspace,
+  DEFAULT_SLIDE_TRANSITION,
+  TRANSITION_DURATION_PRESETS,
   type CoverArchetypeId,
   type CustomDesignPresetStoreState,
+  type DesignReferenceFidelityMode,
   type PresentationAttachmentSummary,
   type PresentationRecord,
   type PresentationStoreState,
   type PresentationWorkspace,
+  type SlideTransitionType,
 } from './index';
 
 interface Props {
@@ -71,7 +77,7 @@ export function PresentationWorkspaceModal({
         setPresetStore(dPresets);
       let nextState = pState;
       let targetId = initialPresentationId || '';
-      const existingList = nextState.workspaces || [];
+      const existingList = filterWorkspacesByCompany(nextState.workspaces || [], ws.activeCompanyId);
 
       if (targetId && existingList.some((w) => w.presentationId === targetId)) {
         setStore(nextState);
@@ -84,6 +90,7 @@ export function PresentationWorkspaceModal({
           title: '',
           instructions: initialInstruction || '',
           language: lang,
+          companyId: ws.activeCompanyId || undefined,
           sessionId,
           includeCompanyKnowledge: false,
           selectedCompanyId: ws.activeCompanyId || undefined,
@@ -107,7 +114,7 @@ export function PresentationWorkspaceModal({
 
   if (!open) return null;
 
-  const workspaces = store?.workspaces || [];
+  const workspaces = filterWorkspacesByCompany(store?.workspaces || [], ws.activeCompanyId);
   const activeWs = workspaces.find((w) => w.presentationId === activeId) || workspaces[0];
   const latestRecord: PresentationRecord | undefined = activeWs
     ? (store?.presentations || []).find(
@@ -126,6 +133,7 @@ export function PresentationWorkspaceModal({
     if (!store || generating) return;
     const created = createPresentationWorkspace({
       language: lang,
+      companyId: ws.activeCompanyId || undefined,
       sessionId,
       includeCompanyKnowledge: false,
       selectedCompanyId: ws.activeCompanyId || undefined,
@@ -218,20 +226,25 @@ export function PresentationWorkspaceModal({
         .join('\n');
 
       const selectedProject = activeWs.selectedProjectId
-        ? state.projects.find((p) => p.id === activeWs.selectedProjectId) || null
+        ? ws.projects.find((p) => p.id === activeWs.selectedProjectId) || null
         : null;
 
+      const scopedCompanyId = ws.activeCompanyId || activeWs.companyId || activeWs.selectedCompanyId;
       const res = await generateOrRevisePresentation({
         instruction,
         sessionId: sessionId || activeWs.sessionId,
-        companyId: activeWs.includeCompanyKnowledge ? activeWs.selectedCompanyId : undefined,
+        companyId: scopedCompanyId,
         activeProject: selectedProject,
         companyKnowledge: activeWs.includeCompanyKnowledge ? ckState : undefined,
         professionalDocs: state.knowledgeDocs || [],
         professionalChunks: state.knowledgeChunks || [],
         aiSettings: resolveAiSettings(state.settings.ai),
         appLang: activeWs.language,
-        workspace: activeWs,
+        workspace: {
+          ...activeWs,
+          companyId: scopedCompanyId,
+          selectedCompanyId: activeWs.includeCompanyKnowledge ? scopedCompanyId : activeWs.selectedCompanyId,
+        },
         existingPresentation: latestRecord,
       });
 
@@ -264,7 +277,7 @@ export function PresentationWorkspaceModal({
         )
       : [];
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       data-testid="presentation-workspace-modal"
@@ -551,6 +564,64 @@ export function PresentationWorkspaceModal({
                       </label>
                     </div>
 
+                    {/* Native PowerPoint Slide Transitions (slide-to-slide only, On Click) */}
+                    <div className="grid g2" style={{ gap: 10 }}>
+                      <label className="stack" style={{ gap: 3 }}>
+                        <small className="muted">{tr('Slide Transition (On Click)', 'Transisi Slide (On Click)')}</small>
+                        <select
+                          className="input"
+                          data-testid="pw-slide-transition"
+                          style={{ fontSize: 12, padding: '5px 8px' }}
+                          value={activeWs.transition?.type || DEFAULT_SLIDE_TRANSITION.type}
+                          disabled={generating}
+                          onChange={(e) => {
+                            const nextType = e.target.value as SlideTransitionType;
+                            void persistWorkspace({
+                              ...activeWs,
+                              transition: {
+                                type: nextType,
+                                durationSec: activeWs.transition?.durationSec ?? DEFAULT_SLIDE_TRANSITION.durationSec,
+                                advanceOnClick: true,
+                              },
+                            });
+                          }}
+                        >
+                          <option value="fade">{tr('Fade (Default)', 'Fade (Default)')}</option>
+                          <option value="push">{tr('Push', 'Push')}</option>
+                          <option value="morph">{tr('Morph (PowerPoint 2019+/365)', 'Morph (PowerPoint 2019+/365)')}</option>
+                          <option value="none">{tr('None (Disabled)', 'None (Nonaktif)')}</option>
+                        </select>
+                      </label>
+
+                      <label className="stack" style={{ gap: 3 }}>
+                        <small className="muted">{tr('Transition Duration', 'Durasi Transisi')}</small>
+                        <select
+                          className="input"
+                          data-testid="pw-transition-duration"
+                          style={{ fontSize: 12, padding: '5px 8px' }}
+                          value={String(activeWs.transition?.durationSec ?? DEFAULT_SLIDE_TRANSITION.durationSec)}
+                          disabled={generating || (activeWs.transition?.type || DEFAULT_SLIDE_TRANSITION.type) === 'none'}
+                          onChange={(e) => {
+                            const nextDur = Number(e.target.value) || DEFAULT_SLIDE_TRANSITION.durationSec;
+                            void persistWorkspace({
+                              ...activeWs,
+                              transition: {
+                                type: activeWs.transition?.type || DEFAULT_SLIDE_TRANSITION.type,
+                                durationSec: nextDur,
+                                advanceOnClick: true,
+                              },
+                            });
+                          }}
+                        >
+                          {TRANSITION_DURATION_PRESETS.map((sec) => (
+                            <option key={sec} value={String(sec)}>
+                              {sec.toFixed(1)}s{sec === 0.7 ? ` (${tr('Default', 'Default')})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
                     <div className="row between wrap gap" style={{ alignItems: 'center' }}>
                       <input
                         ref={designRefInputRef}
@@ -653,6 +724,168 @@ export function PresentationWorkspaceModal({
                             `${resolved.preset.name} · ${resolved.preset.typography.headingFont} / ${resolved.preset.typography.bodyFont}`,
                           )}
                     </small>
+
+                    {/* High-Fidelity Visual Reference Preview (Phase G) */}
+                    {(activeWs.designReference?.profile || resolved.preset.referenceProfile) && (() => {
+                      const prof = activeWs.designReference?.profile || resolved.preset.referenceProfile!;
+                      return (
+                        <div
+                          data-testid="pw-design-ref-preview"
+                          className="stack"
+                          style={{
+                            gap: 6,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            background: '#ffffff',
+                            border: '1px solid #cbd5e1',
+                            fontSize: 11,
+                          }}
+                        >
+                          <div className="row between wrap gap" style={{ alignItems: 'center' }}>
+                            <b>
+                              {tr('Visual Reference Preview', 'Pratinjau Referensi Visual')} · {prof.slideDimensions.aspectRatioLabel} ({prof.slideCount} {tr('slides', 'slide')})
+                            </b>
+                            <select
+                              className="input"
+                              data-testid="pw-ref-fidelity"
+                              style={{ width: 'auto', fontSize: 11, padding: '3px 6px' }}
+                              value={activeWs.referenceFidelity || 'high'}
+                              disabled={generating}
+                              onChange={(e) =>
+                                void persistWorkspace({
+                                  ...activeWs,
+                                  referenceFidelity: e.target.value as DesignReferenceFidelityMode,
+                                })
+                              }
+                            >
+                              <option value="high">{tr('High Fidelity (Default)', 'Fidelitas Tinggi (Default)')}</option>
+                              <option value="balanced">{tr('Balanced Adaptation', 'Adaptasi Seimbang')}</option>
+                              <option value="adaptive">{tr('Adaptive Identity', 'Identitas Adaptif')}</option>
+                            </select>
+                          </div>
+
+                          {/* Extracted Fonts */}
+                          <div>
+                            <span className="muted">{tr('Fonts:', 'Font:')}</span>{' '}
+                            {prof.extractedFonts.slice(0, 4).map((f) => (
+                              <span
+                                key={f.family}
+                                style={{
+                                  display: 'inline-block',
+                                  marginRight: 6,
+                                  padding: '1px 5px',
+                                  borderRadius: 4,
+                                  background: f.availableInEnvironment ? '#eef2ff' : '#fef3c7',
+                                  color: f.availableInEnvironment ? '#1e3a5f' : '#92400e',
+                                  fontFamily: f.family,
+                                }}
+                                title={f.substitutionNote || f.family}
+                              >
+                                {f.family}
+                                {!f.availableInEnvironment && f.fallbackFamily ? ` → ${f.fallbackFamily}` : ''}
+                              </span>
+                            ))}
+                          </div>
+
+                          {/* Layout Wireframe Thumbnails */}
+                          {prof.layoutPatterns.length > 0 && (
+                            <div className="row gap" style={{ overflowX: 'auto', paddingBottom: 2 }}>
+                              {prof.layoutPatterns.slice(0, 5).map((lp) => (
+                                <div key={lp.layoutId} style={{ textAlign: 'center', flexShrink: 0 }}>
+                                  <svg
+                                    width="68"
+                                    height="38"
+                                    viewBox="0 0 100 56"
+                                    style={{
+                                      borderRadius: 4,
+                                      border: '1px solid #cbd5e1',
+                                      background: `#${lp.background.color || prof.colorSystem.background}`,
+                                      display: 'block',
+                                    }}
+                                  >
+                                    {lp.shapeComposition.slice(0, 6).map((sh) => (
+                                      <rect
+                                        key={sh.id}
+                                        x={sh.box.x * 100}
+                                        y={sh.box.y * 56}
+                                        width={Math.max(1.5, sh.box.w * 100)}
+                                        height={Math.max(1.5, sh.box.h * 56)}
+                                        fill={`#${sh.fillColor || prof.colorSystem.accent}`}
+                                        opacity={0.85}
+                                      />
+                                    ))}
+                                    {lp.imagePlacement.slice(0, 3).map((im, i) => (
+                                      <rect
+                                        key={i}
+                                        x={im.box.x * 100}
+                                        y={im.box.y * 56}
+                                        width={im.box.w * 100}
+                                        height={im.box.h * 56}
+                                        fill="#94a3b8"
+                                        opacity={0.75}
+                                      />
+                                    ))}
+                                    {lp.objectGeometry
+                                      .filter((o) => o.hasText)
+                                      .slice(0, 4)
+                                      .map((tx) => (
+                                        <rect
+                                          key={tx.id}
+                                          x={tx.box.x * 100}
+                                          y={tx.box.y * 56}
+                                          width={Math.max(4, tx.box.w * 100)}
+                                          height={Math.max(2.5, Math.min(8, tx.box.h * 56))}
+                                          fill={`#${tx.dominantTextColor || prof.colorSystem.textPrimary}`}
+                                          opacity={0.65}
+                                        />
+                                      ))}
+                                  </svg>
+                                  <div className="muted" style={{ fontSize: 9, marginTop: 2 }}>
+                                    S{lp.sourceSlide} · {lp.layoutCategory.replace(/_/g, ' ').slice(0, 12)}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Extracted Asset Library Strip */}
+                          {prof.visualAssets.length > 0 && (
+                            <div className="row gap wrap" style={{ alignItems: 'center' }}>
+                              <span className="muted">{tr('Extracted Assets:', 'Aset Visual:')}</span>
+                              {prof.visualAssets.slice(0, 5).map((a) => (
+                                <div
+                                  key={a.assetId}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    padding: '2px 5px',
+                                    borderRadius: 4,
+                                    border: '1px solid #e2e8f0',
+                                    background: '#f8fafc',
+                                  }}
+                                >
+                                  {a.dataUrl && (
+                                    <img
+                                      src={a.dataUrl}
+                                      alt={a.originalFilename}
+                                      style={{ width: 18, height: 14, objectFit: 'cover', borderRadius: 2 }}
+                                    />
+                                  )}
+                                  <span style={{ fontSize: 10 }}>{a.assetCategory}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {prof.extractionWarnings.length > 0 && (
+                            <div style={{ color: '#92400e', fontSize: 10.5 }}>
+                              ⚠ {prof.extractionWarnings[0]}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })()}
@@ -701,6 +934,35 @@ export function PresentationWorkspaceModal({
                       <div className="muted" style={{ marginTop: 2 }}>
                         {latestRecord.qualityReport.summaryText}
                       </div>
+                    </div>
+                  )}
+                  {latestRecord.designFidelityReport && (
+                    <div
+                      data-testid="pw-fidelity-report"
+                      style={{
+                        fontSize: 11,
+                        marginBottom: 8,
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: '#eef4fa',
+                        border: '1px solid #93c5fd',
+                      }}
+                    >
+                      <b>
+                        {tr('Design Reference Fidelity:', 'Fidelitas Referensi Desain:')}{' '}
+                        {latestRecord.designFidelityReport.overallFidelityScore}/100 ({latestRecord.designFidelityReport.fidelityMode})
+                      </b>
+                      <div className="muted" style={{ marginTop: 2 }}>
+                        {tr(
+                          `Structural ${latestRecord.designFidelityReport.structuralFidelity}% · Composition ${latestRecord.designFidelityReport.compositionFidelity}% · Visual: ${latestRecord.designFidelityReport.visualFidelity.score !== null ? `${latestRecord.designFidelityReport.visualFidelity.score}%` : latestRecord.designFidelityReport.visualFidelity.label} · Diversity ${Math.round(latestRecord.designFidelityReport.layoutDiversityRatio * 100)}% · Assets reused: ${latestRecord.designFidelityReport.assetReuseCount}`,
+                          `Struktural ${latestRecord.designFidelityReport.structuralFidelity}% · Komposisi ${latestRecord.designFidelityReport.compositionFidelity}% · Visual: ${latestRecord.designFidelityReport.visualFidelity.score !== null ? `${latestRecord.designFidelityReport.visualFidelity.score}%` : latestRecord.designFidelityReport.visualFidelity.label} · Diversitas ${Math.round(latestRecord.designFidelityReport.layoutDiversityRatio * 100)}% · Aset digunakan: ${latestRecord.designFidelityReport.assetReuseCount}`,
+                        )}
+                      </div>
+                      {latestRecord.designFidelityReport.knownSubstitutions.length > 0 && (
+                        <div style={{ color: '#92400e', marginTop: 2 }}>
+                          ⚠ {latestRecord.designFidelityReport.knownSubstitutions[0]}
+                        </div>
+                      )}
                     </div>
                   )}
                   <div className="row gap wrap">
@@ -922,7 +1184,7 @@ export function PresentationWorkspaceModal({
                       void persistWorkspace({
                         ...activeWs,
                         includeCompanyKnowledge: e.target.checked,
-                        selectedCompanyId: activeWs.selectedCompanyId || ws.activeCompanyId || state.companies[0]?.id,
+                        selectedCompanyId: ws.activeCompanyId || activeWs.selectedCompanyId || state.companies[0]?.id,
                       })
                     }
                   />
@@ -947,7 +1209,10 @@ export function PresentationWorkspaceModal({
                       }
                     >
                       <option value="">{tr('Select company…', 'Pilih perusahaan…')}</option>
-                      {state.companies.map((c) => (
+                      {(ws.activeCompanyId
+                        ? state.companies.filter((c) => c.id === ws.activeCompanyId)
+                        : state.companies
+                      ).map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.name}
                         </option>
@@ -995,7 +1260,7 @@ export function PresentationWorkspaceModal({
                     }
                   >
                     <option value="">{tr('None — do not include project data', 'Tidak ada — jangan sertakan data proyek')}</option>
-                    {state.projects.map((p) => (
+                    {ws.projects.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
                       </option>
@@ -1051,6 +1316,7 @@ export function PresentationWorkspaceModal({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

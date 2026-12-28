@@ -104,7 +104,13 @@ export function upsertPresentationRecord(
 export function getLatestPresentationForSession(
   state: PresentationStoreState,
   sessionId?: string,
+  companyId?: string,
 ): PresentationRecord | undefined {
   if (!sessionId) return undefined;
-  return state.presentations.find((p) => p.sessionId === sessionId);
+  const cid = typeof companyId === 'string' ? companyId.trim() : '';
+  return state.presentations.find((p) => {
+    if (p.sessionId !== sessionId) return false;
+    if (cid) return p.companyId === cid;
+    return true;
+  });
 }

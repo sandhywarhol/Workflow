@@ -193,9 +193,14 @@ function buildGeminiPayload({ messages, format, numPredict, temperature }) {
   if (!contents.length) {
     contents.push({ role: 'user', parts: [{ text: 'Proceed.' }] });
   }
+  const maxOut = Math.max(256, Math.min(8192, Number(numPredict) || 3072));
   const generationConfig = {
     temperature: Number(temperature ?? 0.25),
-    maxOutputTokens: Math.max(256, Math.min(8192, Number(numPredict) || 3072)),
+    maxOutputTokens: maxOut,
+    // Cap thinking tokens so Gemini 2.5 thinking models never starve visible output on moderate maxOutputTokens
+    thinkingConfig: {
+      thinkingBudget: Math.min(1024, Math.floor(maxOut * 0.25)),
+    },
   };
   if (format === 'json') {
     generationConfig.responseMimeType = 'application/json';

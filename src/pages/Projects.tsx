@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { newProject, useStore, useT, useWorkspace } from '../store';
 import { Alerts, Badge, BackLink, Card, Empty, Field, PageHeader, ProgressBar, Select, TextArea, TextInput, useToast } from '../ui';
-import { Origin, Priority, Project, ProjectCore } from '../types';
+import { Origin, Priority, Project, ProjectCore, WorkflowProfileId } from '../types';
+import { WORKFLOW_PROFILE_PRESETS } from '../workflow/adaptiveConfig';
 import { budgetOf, healthOf, isApproved } from '../calc';
 import { fmtDate, healthLabel, healthTone, money, pct, priorityLabel, statusLabel, statusTone } from '../format';
 import { projectHome } from '../Shell';
@@ -123,9 +124,10 @@ function ProjectCard({ p, lang }: { p: Project; lang: 'en' | 'id' }) {
 export function CreateProject() {
   const { state, update } = useStore();
   const ws = useWorkspace();
-  const { tr } = useT();
+  const { tr, lang } = useT();
   const nav = useNavigate();
   const toast = useToast();
+  const [workflowProfile, setWorkflowProfile] = useState<WorkflowProfileId>('flexible');
   const [c, setC] = useState<ProjectCore>({
     companyId: ws.activeCompanyId || undefined,
     origin: 'assigned',
@@ -160,18 +162,17 @@ export function CreateProject() {
   const submit = () => {
     const e: string[] = [];
     if (!c.name.trim()) e.push(tr('Project Name is required', 'Nama Proyek wajib diisi'));
-    if (!c.department.trim()) e.push(tr('Department is required', 'Departemen wajib diisi'));
-    if (!c.owner.trim()) e.push(tr('Project Owner is required', 'Project Owner wajib diisi'));
-    if (!c.description.trim()) e.push(tr('Initial Description is required', 'Deskripsi Awal wajib diisi'));
-    if (c.origin === 'assigned' && !c.assignedBy.trim()) e.push(tr('Assigned By is required', 'Assigned By wajib diisi'));
-    if (c.origin === 'self' && !c.opportunity.trim())
-      e.push(tr('Business Opportunity / Reason is required', 'Peluang / Alasan Bisnis wajib diisi'));
     setErrors(e);
     if (e.length) return;
     // Normalize department casing to match existing department if same (case-insensitive)
     const rawDept = c.department.trim();
-    const matchedDept = existingDepts.find((d) => d.toLowerCase() === rawDept.toLowerCase()) || rawDept;
-    const p = newProject({ ...c, name: c.name.trim(), department: matchedDept, owner: c.owner.trim() });
+    const matchedDept = rawDept
+      ? existingDepts.find((d) => d.toLowerCase() === rawDept.toLowerCase()) || rawDept
+      : '';
+    const p = newProject(
+      { ...c, name: c.name.trim(), department: matchedDept, owner: c.owner.trim() },
+      { workflowProfile },
+    );
     update((d) => {
       d.projects.push(p);
     });
@@ -213,18 +214,33 @@ export function CreateProject() {
               />
             </Field>
           )}
+          <Field
+            label={tr('Workflow Profile', 'Profil Workflow')}
+            hint={WORKFLOW_PROFILE_PRESETS[workflowProfile].description[lang]}
+          >
+            <Select<WorkflowProfileId>
+              value={workflowProfile}
+              onChange={(v) => setWorkflowProfile(v)}
+              options={(
+                ['flexible', 'standard_full', 'lightweight_execution', 'strategy_only', 'custom'] as WorkflowProfileId[]
+              ).map((id) => ({
+                value: id,
+                label: WORKFLOW_PROFILE_PRESETS[id].label[lang],
+              }))}
+            />
+          </Field>
           <div className="grid g2">
             <Field label={tr('Project Name', 'Nama Proyek')} required>
               <TextInput value={c.name} onChange={(v) => set({ name: v })} />
             </Field>
-            <Field label={tr('Priority', 'Prioritas')} required>
+            <Field label={tr('Priority', 'Prioritas')}>
               <Select<Priority>
                 value={c.priority}
                 onChange={(v) => set({ priority: v })}
                 options={(['Low', 'Medium', 'High'] as Priority[]).map((x) => ({ value: x, label: priorityLabel(x, tr) }))}
               />
             </Field>
-            <Field label={tr('Department', 'Departemen')} required>
+            <Field label={tr('Department (optional)', 'Departemen (opsional)')}>
               <input
                 className="input"
                 list="dept-list"
@@ -255,7 +271,7 @@ export function CreateProject() {
                 </div>
               )}
             </Field>
-            <Field label="Project Owner" required>
+            <Field label={tr('Project Owner (optional)', 'Project Owner (opsional)')}>
               <input
                 className="input"
                 list="owner-list"
@@ -269,12 +285,12 @@ export function CreateProject() {
               </datalist>
             </Field>
           </div>
-          <Field label={tr('Initial Description', 'Deskripsi Awal')} required>
+          <Field label={tr('Initial Description (optional)', 'Deskripsi Awal (opsional)')}>
             <TextArea value={c.description} onChange={(v) => set({ description: v })} rows={3} aiContext="project_description" />
           </Field>
           {c.origin === 'assigned' ? (
             <div className="grid g2">
-              <Field label="Assigned By" required>
+              <Field label={tr('Assigned By (optional)', 'Assigned By (opsional)')}>
                 <TextInput value={c.assignedBy} onChange={(v) => set({ assignedBy: v })} />
               </Field>
               <Field label={tr('Reference Brief / Instruction (link or note)', 'Brief / Instruksi Referensi (tautan atau catatan)')}>
@@ -282,7 +298,7 @@ export function CreateProject() {
               </Field>
             </div>
           ) : (
-            <Field label={tr('Business Opportunity / Reason', 'Peluang / Alasan Bisnis')} required>
+            <Field label={tr('Business Opportunity / Reason (optional)', 'Peluang / Alasan Bisnis (opsional)')}>
               <TextArea value={c.opportunity} onChange={(v) => set({ opportunity: v })} rows={3} aiContext="problem_opportunity" />
             </Field>
           )}

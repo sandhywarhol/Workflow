@@ -10,9 +10,11 @@
  * A Design Reference is ALWAYS tagged `strictlyDesignOnly: true` and `optInAsContentSource: false`
  * by default. Its text NEVER leaks into Presentation Content Sources unless explicitly opted in.
  */
-import { extractPptxContent } from './pptxExtractor';
+import { extractDeepPptxStructure } from './deepPptxExtractor';
+import { analyzeDesignStructure } from './designStructureAnalyzer';
 import { getBuiltInDesignPreset } from './designPresets';
 import type { CoverArchetypeId, DesignPresetSpec, DesignReferenceAnalysis } from './types';
+import type { DesignReferenceFidelityMode, DesignReferenceProfile } from './designReferenceTypes';
 
 function makeRefId(): string {
   return `dref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -119,25 +121,42 @@ function mapToSafePptxFont(rawFont?: string, fallback = 'Calibri'): string {
 export async function analyzeDesignReferenceFile(input: {
   fileName: string;
   bytes: Uint8Array;
+  fidelityMode?: DesignReferenceFidelityMode;
 }): Promise<DesignReferenceAnalysis> {
+  const referenceId = makeRefId();
   const ext = (input.fileName.split('.').pop() || '').toLowerCase();
   const format: 'pptx' | 'pdf' = ext === 'pdf' ? 'pdf' : 'pptx';
   const warnings: string[] = [];
   let rawColors: string[] = [];
   let rawFonts: string[] = [];
+  let profile: DesignReferenceProfile | undefined;
+  let referenceTextFingerprints: string[] = [];
 
   if (format === 'pptx') {
-    const extracted = await extractPptxContent(input.bytes);
-    if (!extracted.ok) {
-      warnings.push(extracted.error || 'Could not parse full PPTX theme; applied safe visual defaults.');
+    const deep = await extractDeepPptxStructure(input.bytes, referenceId, input.fileName);
+    if (!deep.ok) {
+      warnings.push(deep.error || 'Could not parse full PPTX structure; applied safe visual defaults.');
+    } else {
+      profile = analyzeDesignStructure(deep, {
+        referenceId,
+        originalFilename: input.fileName,
+        fidelityMode: input.fidelityMode || 'high',
+      });
+      rawColors = [
+        profile.colorSystem.coverBackground,
+        profile.colorSystem.background,
+        profile.colorSystem.primary,
+        profile.colorSystem.secondary,
+        profile.colorSystem.accent,
+        ...profile.colorSystem.observedColors.map((c) => c.hex),
+      ];
+      // Preserve EXACT original font names (never silently discard them!)
+      rawFonts = profile.extractedFonts.map((f) => f.family);
+      warnings.push(...profile.extractionWarnings);
+      referenceTextFingerprints = Array.from(
+        new Set(deep.slides.flatMap((s) => s.referenceTextFingerprintTokens)),
+      ).slice(0, 60);
     }
-    const theme = extracted.theme;
-    const orderedKeys = ['accent1', 'accent2', 'accent3', 'dk1', 'dk2', 'lt1', 'lt2', 'accent4', 'accent5'];
-    for (const k of orderedKeys) {
-      if (theme.colors[k]) rawColors.push(theme.colors[k]);
-    }
-    if (theme.majorFont) rawFonts.push(theme.majorFont);
-    if (theme.minorFont && theme.minorFont !== theme.majorFont) rawFonts.push(theme.minorFont);
   } else {
     const pdfHints = extractPdfVisualHints(input.bytes);
     rawColors = pdfHints.colors;
@@ -147,21 +166,51 @@ export async function analyzeDesignReferenceFile(input: {
     }
   }
 
-  const picked = pickDistinctColors(rawColors);
-  const headingFont = mapToSafePptxFont(rawFonts[0], 'Calibri');
-  const bodyFont = mapToSafePptxFont(rawFonts[1] || rawFonts[0], 'Calibri');
-  const isSerif = headingFont === 'Georgia';
-  const recommendedCoverArchetype: CoverArchetypeId = isSerif
-    ? 'editorial_asymmetric'
-    : hexLuminance(picked.coverBg) < 0.25
-      ? 'geometric_composition'
-      : 'minimalist_corporate';
+  const picked = profile
+    ? {
+        bg: profile.colorSystem.background,
+        text: profile.colorSystem.textPrimary,
+        primary: profile.colorSystem.primary,
+        secondary: profile.colorSystem.secondary,
+        accent: profile.colorSystem.accent,
+        coverBg: profile.colorSystem.coverBackground,
+        coverText: profile.colorSystem.coverText,
+        chartColors: Array.from(
+          new Set([
+            profile.colorSystem.primary,
+            profile.colorSystem.secondary,
+            profile.colorSystem.accent,
+            ...profile.colorSystem.observedColors.map((c) => c.hex).filter((h) => h !== profile!.colorSystem.background),
+          ]),
+        ).slice(0, 5),
+      }
+    : pickDistinctColors(rawColors);
 
-  const visualTone = isSerif
-    ? 'Editorial Serif & Warm Contrast'
-    : hexLuminance(picked.coverBg) < 0.25
-      ? 'Bold Dark-Cover Modern Executive'
-      : 'Clean Structured Modern';
+  // Preserve exact extracted font family from PPTX profile; only map fallback for PDF hints
+  const headingFont = profile
+    ? profile.typographySystem.display_cover.fontFamily
+    : mapToSafePptxFont(rawFonts[0], 'Calibri');
+  const bodyFont = profile
+    ? profile.typographySystem.body.fontFamily
+    : mapToSafePptxFont(rawFonts[1] || rawFonts[0], 'Calibri');
+  const isSerif = /georgia|garamond|times|playfair|merriweather|baskerville|serif/i.test(headingFont);
+  const recommendedCoverArchetype: CoverArchetypeId = profile?.coverRules?.coverImages.length
+    ? 'photography_dominant'
+    : profile?.compositionRules.balanceStyle === 'asymmetric'
+      ? 'editorial_asymmetric'
+      : isSerif
+        ? 'editorial_asymmetric'
+        : hexLuminance(picked.coverBg) < 0.25
+          ? 'geometric_composition'
+          : 'minimalist_corporate';
+
+  const visualTone = profile
+    ? `${profile.compositionRules.balanceStyle} · ${profile.graphicLanguage.summary}`
+    : isSerif
+      ? 'Editorial Serif & Warm Contrast'
+      : hexLuminance(picked.coverBg) < 0.25
+        ? 'Bold Dark-Cover Modern Executive'
+        : 'Clean Structured Modern';
 
   const baseName = input.fileName.replace(/\.(pptx|pdf)$/i, '').replace(/[_-]+/g, ' ').trim();
   const now = new Date().toISOString();
@@ -174,30 +223,30 @@ export async function analyzeDesignReferenceFile(input: {
     category: 'custom',
     palette: {
       bg: picked.bg,
-      surface: 'FFFFFF',
+      surface: profile?.colorSystem.surface || 'FFFFFF',
       surfaceAlt: picked.bg === 'FFFFFF' ? 'F3F4F6' : 'F1F5F9',
       text: picked.text,
-      muted: '64748B',
+      muted: profile?.colorSystem.textMuted || '64748B',
       primary: picked.primary,
       secondary: picked.secondary,
       accent: picked.accent,
-      line: 'CBD5E1',
+      line: profile?.colorSystem.line || 'CBD5E1',
       coverBg: picked.coverBg,
       coverText: picked.coverText,
       coverMuted: hexLuminance(picked.coverBg) < 0.45 ? 'CBD5E1' : '64748B',
       coverAccent: picked.accent,
       tableHeaderBg: picked.primary,
       tableHeaderText: hexLuminance(picked.primary) < 0.5 ? 'FFFFFF' : '111827',
-      tableStripeBg: 'F8FAFC',
-      chartColors: picked.chartColors,
+      tableStripeBg: hexLuminance(picked.bg) < 0.35 ? '1E293B' : 'F8FAFC',
+      chartColors: picked.chartColors.length >= 3 ? picked.chartColors : [picked.primary, picked.secondary, picked.accent, '64748B'],
     },
     typography: {
       headingFont,
       bodyFont,
-      titleSizePt: 34,
-      slideTitleSizePt: 22,
-      bodySizePt: 11.5,
-      captionSizePt: 8.5,
+      titleSizePt: profile?.typographySystem.display_cover.fontSizePt || 34,
+      slideTitleSizePt: profile?.typographySystem.slide_heading.fontSizePt || 22,
+      bodySizePt: profile?.typographySystem.body.fontSizePt || 11.5,
+      captionSizePt: profile?.typographySystem.caption.fontSizePt || 8.5,
       uppercaseEyebrow: true,
     },
     spacing: {
@@ -206,7 +255,7 @@ export async function analyzeDesignReferenceFile(input: {
       marginBottom: 0.36,
       cardRadius: isSerif ? 0.03 : 0.06,
       borderWidth: 0.75,
-      density: isSerif ? 'airy' : 'balanced',
+      density: (profile?.compositionRules.avgWhitespaceRatio || 0.4) >= 0.48 ? 'airy' : 'balanced',
     },
     defaultCoverArchetype: recommendedCoverArchetype,
     preferredLayouts: ['executive_summary', 'kpi_cards', 'two_column', 'table', 'chart', 'conclusion'],
@@ -214,18 +263,21 @@ export async function analyzeDesignReferenceFile(input: {
     createdAt: now,
     updatedAt: now,
     sourceReferenceName: input.fileName,
+    referenceProfile: profile,
   };
 
   return {
-    referenceId: makeRefId(),
+    referenceId,
     fileName: input.fileName,
     format,
     analyzedAt: now,
-    extractedColors: Array.from(new Set(rawColors)).slice(0, 8),
-    extractedFonts: rawFonts.slice(0, 4),
+    extractedColors: Array.from(new Set(rawColors)).slice(0, 10),
+    extractedFonts: rawFonts.slice(0, 8),
     visualTone,
     recommendedCoverArchetype,
     suggestedPresetSpec,
+    profile,
+    referenceTextFingerprints,
     warnings,
     strictlyDesignOnly: true,
     optInAsContentSource: false,

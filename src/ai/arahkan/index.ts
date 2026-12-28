@@ -5,4 +5,8 @@ export * from './prompts';
 export * from './aiEngine';
 export * from './decisionService';
 export * from './briefService';
+export * from './workPlanService';
+export * from './deliverablesService';
+export * from './agentHandoffAdapter';
 export * from './handoverService';
+export * from './ArahkanCompanion';

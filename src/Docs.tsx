@@ -6,7 +6,10 @@ import { formatStatusLabel } from './statusDictionary';
 import { summarizeBudget, typeOf } from './ai/agent/budget';
 import { getMetadataAuthorityLabel, totalDeliverableOutputs } from './ai/agent/facts';
 import { classifyKpiGroup } from './ai/agent/finalize';
-import { useDocT, useStore, useT } from './store';
+import { getFinalApprovalSummary, stripInternalAiLabels } from './ai/finalApproval/finalApprovalEngine';
+import { FinalApprovalModal } from './ai/finalApproval/FinalApprovalModal';
+import { useDocT, useStore, useT, useWorkspace } from './store';
+import { getCompanyLogoDataUrlWithMeta, useCompanyLogo } from './companyLogos';
 import {
   achievement,
   activityProgress,
@@ -161,17 +164,59 @@ export function DocView({
   presentation,
   brandingOverride,
   onBrandingChange,
+  project,
 }: {
   doc: DocData;
   presentation?: boolean;
   brandingOverride?: DocumentBrandingOverride;
   onBrandingChange?: (next: DocumentBrandingOverride | undefined) => void;
+  /** Optional project binding to enable centralized Final Project Approval before PDF export */
+  project?: Project;
 }) {
   const { tr } = useT();
   const { state } = useStore();
+  const ws = useWorkspace();
   const { docLang, setDocLang } = useDocT();
   const [pres, setPres] = useState(false);
-  const exportPdf = async () => {
+  const [finalApprovalOpen, setFinalApprovalOpen] = useState(false);
+  const faSummary = project ? getFinalApprovalSummary(project) : null;
+
+  const docCompanyId = project?.companyId || ws.activeCompanyId;
+  const docCompany = docCompanyId ? (state.companies || []).find((c) => c.id === docCompanyId) : undefined;
+  const { objectUrl: companyLogoUrl } = useCompanyLogo(docCompany?.id, docCompany?.logo?.updatedAt);
+  const [companyLogoDataUrl, setCompanyLogoDataUrl] = useState<string>('');
+
+  useEffect(() => {
+    let alive = true;
+    if (!docCompany?.id || !docCompany.logo?.hasLogo) {
+      setCompanyLogoDataUrl('');
+      return;
+    }
+    void getCompanyLogoDataUrlWithMeta(docCompany.id).then((res) => {
+      if (!alive) return;
+      setCompanyLogoDataUrl(res?.dataUrl || '');
+    });
+    return () => {
+      alive = false;
+    };
+  }, [docCompany?.id, docCompany?.logo?.updatedAt, docCompany?.logo?.hasLogo]);
+
+  const effectiveGlobalBranding = (() => {
+    const base = state.settings.documentBranding;
+    if (!companyLogoDataUrl) return base;
+    const hasExplicitGlobalLogo = Boolean(base?.logoDataUrl);
+    if (hasExplicitGlobalLogo || base?.disableFooterIdentity || base?.showLogo === false) {
+      return base;
+    }
+    return {
+      ...base,
+      logoDataUrl: companyLogoDataUrl,
+      companyName: base?.companyName || docCompany?.name || '',
+      showLogo: true,
+    };
+  })();
+
+  const runRawExportPdf = async () => {
     const pdfApi = (window as unknown as {
       workflowPdf?: {
         exportA4: (p: {
@@ -183,7 +228,17 @@ export function DocView({
     }).workflowPdf;
 
     if (pdfApi?.exportA4) {
-      const resolved = resolveDocumentBranding(state.settings.documentBranding, brandingOverride);
+      const freshLogo = docCompany?.id && docCompany.logo?.hasLogo ? await getCompanyLogoDataUrlWithMeta(docCompany.id) : null;
+      const exportGlobalBranding =
+        freshLogo?.dataUrl && !state.settings.documentBranding?.logoDataUrl && !state.settings.documentBranding?.disableFooterIdentity && state.settings.documentBranding?.showLogo !== false
+          ? {
+              ...state.settings.documentBranding,
+              logoDataUrl: freshLogo.dataUrl,
+              companyName: state.settings.documentBranding?.companyName || docCompany?.name || '',
+              showLogo: true,
+            }
+          : effectiveGlobalBranding;
+      const resolved = resolveDocumentBranding(exportGlobalBranding, brandingOverride);
       const dateText = `${docLang === 'en' ? 'Generated' : 'Dibuat'} ${fmtDate(new Date().toISOString(), docLang)}`;
       const footerTemplate = buildElectronPdfFooterTemplate(resolved, {
         generatedDateText: dateText,
@@ -205,6 +260,15 @@ export function DocView({
     document.title = doc.filename;
     window.print();
     document.title = old;
+  };
+
+  const exportPdf = async () => {
+    // If bound to a project with pending Final Approval items, open the centralized review popup first
+    if (project && faSummary && !faSummary.isFinal && faSummary.pendingCount > 0) {
+      setFinalApprovalOpen(true);
+      return;
+    }
+    await runRawExportPdf();
   };
   return (
     <div className="doc-wrap">
@@ -249,10 +313,31 @@ export function DocView({
             ▶ Presentation View
           </button>
         )}
+        {project && faSummary && (
+          <button
+            type="button"
+            className="btn ghost"
+            data-testid="btn-doc-final-approval"
+            onClick={() => setFinalApprovalOpen(true)}
+          >
+            {faSummary.isFinal
+              ? tr('✓ Final Document', '✓ Dokumen Final')
+              : faSummary.pendingCount > 0
+                ? tr(`Final Approval (${faSummary.pendingCount})`, `Final Approval (${faSummary.pendingCount})`)
+                : tr('Finalize Document', 'Finalisasi Dokumen')}
+          </button>
+        )}
         <button className="btn" onClick={exportPdf}>
           ⬇ {tr('Export PDF (A4)', 'Ekspor PDF (A4)')}
         </button>
       </div>
+      {project && finalApprovalOpen && (
+        <FinalApprovalModal
+          project={project}
+          onClose={() => setFinalApprovalOpen(false)}
+          onExportAfterFinalize={() => void runRawExportPdf()}
+        />
+      )}
       <article className="doc">
         <div className="doc-cover">
           <header className="doc-top">
@@ -261,7 +346,16 @@ export function DocView({
               {doc.kicker}
             </div>
             <div className="doc-brand">
-              <img src="logo-text.png" alt="Workflow" />
+              {companyLogoUrl && brandingOverride?.mode !== 'none' ? (
+                <img
+                  src={companyLogoUrl}
+                  alt={docCompany?.name || 'Company Logo'}
+                  data-testid="doc-cover-company-logo"
+                  style={{ maxHeight: 44, maxWidth: 160, width: 'auto', height: 'auto', objectFit: 'contain' }}
+                />
+              ) : (
+                <img src="logo-text.png" alt="Workflow" />
+              )}
             </div>
           </header>
 
@@ -301,7 +395,7 @@ export function DocView({
         ))}
 
         <DocumentFooter
-          globalBranding={state.settings.documentBranding}
+          globalBranding={effectiveGlobalBranding}
           docOverride={brandingOverride}
           docLang={docLang}
           docTypeLabel={doc.kicker}
@@ -799,6 +893,8 @@ export function proposalDoc(
   storyboards: Storyboard[] = [],
 ): DocData {
   const { core: c, assessment: a, proposal: pr } = s;
+  const isFinalDoc = pr.finalApproval?.status === 'final';
+  const cleanText = (txt: string) => (isFinalDoc ? stripInternalAiLabels(txt) : txt);
   const total = proposalTotal(pr);
   const bSum = summarizeBudget(pr);
   const pri = priorityLabel(c.priority, tr).toLowerCase();
@@ -903,24 +999,73 @@ export function proposalDoc(
         icon: <IconCompass />,
         body: (() => {
           const approachProposed =
-            pr.facts?.fieldProvenance?.['proposal.approach']?.authority === 'ai_recommended' ||
-            /\[Proposed\]/i.test(pr.approach);
+            !isFinalDoc &&
+            (pr.facts?.fieldProvenance?.['proposal.approach']?.authority === 'ai_recommended' ||
+              /\[Proposed\]/i.test(pr.approach));
           const rationaleProposed =
-            pr.facts?.fieldProvenance?.['proposal.rationale']?.authority === 'ai_recommended' ||
-            /\[Proposed\]/i.test(pr.rationale);
+            !isFinalDoc &&
+            (pr.facts?.fieldProvenance?.['proposal.rationale']?.authority === 'ai_recommended' ||
+              /\[Proposed\]/i.test(pr.rationale));
+          const cs = pr.creativeStrategy;
+          const delivById = new Map((pr.deliverables || []).map((d) => [d.id, d.name]));
           return (
-            <div className="doc-grid-2">
-              <Box
-                icon={<IconCompass />}
-                label={approachProposed ? tr('Strategy (AI Proposed)', 'Strategi (AI Proposed)') : tr('Strategy', 'Strategi')}
-                text={pr.approach}
-                accent
-              />
-              <Box
-                icon={<IconInfo />}
-                label={rationaleProposed ? tr('Rationale (AI Proposed)', 'Alasan Pemilihan (AI Proposed)') : tr('Rationale', 'Alasan Pemilihan')}
-                text={pr.rationale}
-              />
+            <div className="doc-stack">
+              <div className="doc-grid-2">
+                <Box
+                  icon={<IconCompass />}
+                  label={approachProposed ? tr('Strategy (AI Proposed)', 'Strategi (AI Proposed)') : tr('Strategy', 'Strategi')}
+                  text={cleanText(pr.approach)}
+                  accent
+                />
+                <Box
+                  icon={<IconInfo />}
+                  label={rationaleProposed ? tr('Rationale (AI Proposed)', 'Alasan Pemilihan (AI Proposed)') : tr('Rationale', 'Alasan Pemilihan')}
+                  text={cleanText(pr.rationale)}
+                />
+              </div>
+              {cs && (
+                <div className="doc-box" style={{ marginTop: 6 }}>
+                  <div className="doc-box-lbl">
+                    {tr('Structured Creative Breakdown', 'Rincian Strategi Kreatif Terstruktur')}
+                  </div>
+                  <div style={{ fontSize: '8.5pt', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {cs.creativeConcept && (cs.creativeConcept.bigIdea || cs.creativeConcept.coreMessage) && (
+                      <div>
+                        <b>{tr('Creative Concept', 'Konsep Kreatif')}:</b>{' '}
+                        {cleanText([cs.creativeConcept.bigIdea, cs.creativeConcept.coreMessage].filter(Boolean).join(' — '))}
+                      </div>
+                    )}
+                    {cs.creativeDirection && (cs.creativeDirection.visualTreatment || cs.creativeDirection.toneOfVoice) && (
+                      <div>
+                        <b>{tr('Creative Direction', 'Arahan Kreatif')}:</b>{' '}
+                        {cleanText([cs.creativeDirection.visualTreatment, cs.creativeDirection.toneOfVoice].filter(Boolean).join(' · '))}
+                      </div>
+                    )}
+                    {cs.contentStrategy && (cs.contentStrategy.channelRoles || cs.contentStrategy.publishingCadence) && (
+                      <div>
+                        <b>{tr('Content Strategy', 'Strategi Konten')}:</b>{' '}
+                        {cleanText([cs.contentStrategy.channelRoles, cs.contentStrategy.publishingCadence, cs.contentStrategy.ctaAndConversion].filter(Boolean).join(' · '))}
+                      </div>
+                    )}
+                    {(cs.contentPillars || []).length > 0 && (
+                      <div>
+                        <b>{tr('Content Pillars', 'Pilar Konten')}:</b>
+                        <ul style={{ margin: '2px 0 0 16px', padding: 0 }}>
+                          {cs.contentPillars!.map((pl) => {
+                            const linked = (pl.linkedDeliverableIds || []).map((id) => delivById.get(id) || id).join(', ');
+                            return (
+                              <li key={pl.id}>
+                                <b>{cleanText(pl.name)}</b>: {cleanText(pl.purpose)} — {cleanText(pl.keyMessage)}
+                                {linked ? ` (${tr('Deliverables', 'Deliverable')}: ${linked})` : ''}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           );
         })(),
@@ -944,12 +1089,14 @@ export function proposalDoc(
                       ? fmtDate(x.startDate, lang)
                       : 'TBD';
                 const durLabel = x.durationDays
-                  ? `${x.durationDays} ${tr('d', 'h')} (${x.dateSource === 'user' ? 'Fixed' : 'Proposed'})`
+                  ? isFinalDoc
+                    ? `${x.durationDays} ${tr('d', 'h')}`
+                    : `${x.durationDays} ${tr('d', 'h')} (${x.dateSource === 'user' ? 'Fixed' : 'Proposed'})`
                   : '—';
                 const depsLabel =
                   (x.dependencies || []).map((id) => actById.get(id)).filter(Boolean).join(', ') ||
                   tr('None', 'Paralel');
-                const schedStatus = x.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed';
+                const schedStatus = isFinalDoc || x.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed';
                 return (
                   <div className="doc-act-card" key={x.id}>
                     <div className="doc-act-head">
@@ -959,7 +1106,7 @@ export function proposalDoc(
                       </div>
                       <span className="doc-pic-pill">
                         <IconUser /> PIC: {x.pic}
-                        {x.picStatus && x.picStatus !== 'confirmed' ? ` [${x.picStatus === 'proposed' ? 'Proposed' : 'TBD'}]` : ''}
+                        {!isFinalDoc && x.picStatus && x.picStatus !== 'confirmed' ? ` [${x.picStatus === 'proposed' ? 'Proposed' : 'TBD'}]` : ''}
                       </span>
                     </div>
                     <div style={{ fontSize: '8pt', color: '#475569', marginTop: 4, marginBottom: 4 }}>
@@ -1044,8 +1191,8 @@ export function proposalDoc(
                               <td>{del.deadline ? fmtDate(del.deadline, lang) : '—'}</td>
                               <td>{del.pic || 'TBD'}</td>
                               <td>
-                                <div>{del.status === 'confirmed' ? 'Confirmed' : del.status}</div>
-                                {del.specsStatus === 'proposed' && (
+                                <div>{isFinalDoc || del.status === 'confirmed' ? 'Confirmed' : del.status}</div>
+                                {!isFinalDoc && del.specsStatus === 'proposed' && (
                                   <div style={{ fontSize: '7.2pt', color: '#64748b' }}>Specs: Proposed</div>
                                 )}
                               </td>
@@ -1166,7 +1313,9 @@ export function proposalDoc(
                         </td>
                         <td>
                           {x.durationDays
-                            ? `${x.durationDays} ${tr('d', 'h')} (${x.dateSource === 'user' ? 'Fixed' : 'Proposed'})`
+                            ? isFinalDoc
+                              ? `${x.durationDays} ${tr('d', 'h')}`
+                              : `${x.durationDays} ${tr('d', 'h')} (${x.dateSource === 'user' ? 'Fixed' : 'Proposed'})`
                             : '—'}
                         </td>
                         <td>{deps || tr('None', 'Paralel')}</td>
@@ -1174,7 +1323,7 @@ export function proposalDoc(
                         <td>
                           <span className="doc-deadline">{fmtDate(x.dueDate, lang)}</span>
                         </td>
-                        <td>{x.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed'}</td>
+                        <td>{isFinalDoc || x.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed'}</td>
                       </tr>
                     );
                   })}
@@ -1184,7 +1333,7 @@ export function proposalDoc(
                       <td colSpan={2}>
                         <span className="doc-deadline">{fmtDate(m.date, lang)}</span>
                       </td>
-                      <td>{m.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed'}</td>
+                      <td>{isFinalDoc || m.scheduleStatus === 'confirmed' ? 'Confirmed' : 'Proposed'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1321,10 +1470,18 @@ export function proposalDoc(
                   return (
                     <tr key={b.id}>
                       <td><b>{b.category}</b></td>
-                      <td>{ct === 'known' ? 'Known (Confirmed)' : ct === 'estimated' ? 'Estimated (Proposed)' : 'TBD'}</td>
+                      <td>
+                        {isFinalDoc
+                          ? 'Confirmed'
+                          : ct === 'known'
+                            ? 'Known (Confirmed)'
+                            : ct === 'estimated'
+                              ? 'Estimated (Proposed)'
+                              : 'TBD'}
+                      </td>
                       <td>
                         <div>{srcLabel}</div>
-                        <div style={{ fontSize: '7.5pt', color: '#64748b' }}>{authLabel}</div>
+                        {!isFinalDoc && <div style={{ fontSize: '7.5pt', color: '#64748b' }}>{authLabel}</div>}
                       </td>
                       <td>
                         <div>{b.description}</div>
@@ -1466,7 +1623,7 @@ export function proposalDoc(
         })(),
       },
       ...storyboardSections(storyboards, media, tr),
-      ...(includeTeam ? [teamSection(c, pr.activities, tr, pr.facts, pr.unconfirmedPics)] : []),
+      ...(includeTeam ? [teamSection(c, pr.activities, tr, pr.facts, isFinalDoc ? [] : pr.unconfirmedPics)] : []),
       {
         heading: tr('Risk Management & Approval Workflow', 'Manajemen Risiko & Alur Persetujuan'),
         icon: <IconFlag />,

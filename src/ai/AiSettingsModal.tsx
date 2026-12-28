@@ -15,6 +15,10 @@ import {
   SUGGESTED_GEMINI_MODELS,
 } from './services/geminiReasoningService';
 import { DEFAULT_SCHEDULE_CONFIG, resolveScheduleConfig } from './scheduler/engine';
+import {
+  runIsolatedLiveGeminiValidation,
+  type LiveGeminiValidationReport,
+} from './companyKnowledge/liveValidationRunner';
 
 export function AiSettingsModal({ onClose }: { onClose: () => void }) {
   const { state, update } = useStore();
@@ -35,6 +39,14 @@ export function AiSettingsModal({ onClose }: { onClose: () => void }) {
   const [testingGemini, setTestingGemini] = useState(false);
   const [geminiTestOut, setGeminiTestOut] = useState('');
   const [geminiTestErr, setGeminiTestErr] = useState('');
+
+  // Phase C (Development-Only): Isolated Live Gemini Validation state
+  const [showLiveValConsent, setShowLiveValConsent] = useState(false);
+  const [liveValConsentChecked, setLiveValConsentChecked] = useState(false);
+  const [runningLiveVal, setRunningLiveVal] = useState(false);
+  const [liveValStage, setLiveValStage] = useState('');
+  const [liveValReport, setLiveValReport] = useState<LiveGeminiValidationReport | null>(null);
+  const [liveValErr, setLiveValErr] = useState('');
 
   const patchAi = (patch: Partial<typeof ai>) =>
     update((d) => {
@@ -396,6 +408,166 @@ export function AiSettingsModal({ onClose }: { onClose: () => void }) {
             </div>
           );
         })()}
+
+        {/* Phase C: Development-Only Isolated Live Gemini Validation (Excluded from Production Builds) */}
+        {import.meta.env.DEV && (
+          <div className="subcard" style={{ marginTop: 14, padding: 12 }} data-testid="dev-live-gemini-validation-section">
+            <div className="row between wrap gap" style={{ alignItems: 'center' }}>
+              <div>
+                <b style={{ fontSize: 12.5 }}>
+                  {tr('Isolated Live Gemini Validation (Dev Only)', 'Validasi Live Gemini Terisolasi (Khusus Dev)')}
+                </b>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  {tr(
+                    'Runs Phase A–B5 live extraction on synthetic documents in memory only. Zero production DB writes.',
+                    'Menjalankan ekstraksi live Phase A–B5 pada dokumen sintetis di memori saja. Nol penulisan ke DB produksi.',
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn sm"
+                data-testid="dev-live-validation-open-btn"
+                disabled={runningLiveVal}
+                onClick={() => {
+                  setLiveValConsentChecked(false);
+                  setLiveValErr('');
+                  setShowLiveValConsent(true);
+                }}
+              >
+                {runningLiveVal
+                  ? tr('Running…', 'Berjalan…')
+                  : tr('Run Isolated Live Validation', 'Jalankan Validasi Live Terisolasi')}
+              </button>
+            </div>
+
+            {showLiveValConsent && (
+              <div
+                className="subcard"
+                data-testid="dev-live-validation-consent-modal"
+                style={{ marginTop: 10, padding: 12, borderLeft: '3px solid #d97706' }}
+              >
+                <b style={{ fontSize: 12.5, display: 'block', marginBottom: 6 }}>
+                  {tr('Explicit Consent Required — Live Gemini API Validation', 'Persetujuan Eksplisit Diperlukan — Validasi Live Gemini API')}
+                </b>
+                <ul style={{ margin: '0 0 8px', paddingLeft: 18, fontSize: 12, lineHeight: 1.5 }}>
+                  <li>
+                    {tr(
+                      `Will send 2 synthetic company documents (v1 2025 & v2 2026) to Google Gemini API (${ai.geminiModel || DEFAULT_GEMINI_MODEL}) using the active in-memory credential.`,
+                      `Akan mengirim 2 dokumen perusahaan sintetis (v1 2025 & v2 2026) ke Google Gemini API (${ai.geminiModel || DEFAULT_GEMINI_MODEL}) menggunakan credential aktif di memori.`,
+                    )}
+                  </li>
+                  <li>
+                    {tr(
+                      'Estimated requests: at least 3 API calls (1 connectivity ping + v1 extraction + v2 revision; additional calls only if batching or bounded retry occurs). This may consume API quota.',
+                      'Perkiraan request: minimal 3 panggilan API (1 ping konektivitas + ekstraksi v1 + revisi v2; panggilan tambahan hanya jika batching atau retry terbatas terjadi). Dapat menggunakan kuota API.',
+                    )}
+                  </li>
+                  <li>
+                    {tr(
+                      'Strict isolation guarantee: 100% in-memory state, zero writes to production IndexedDB or userData, zero changes to Agent Workflow config, and zero API key exposure in logs or reports.',
+                      'Jaminan isolasi ketat: state 100% di memori, nol penulisan ke IndexedDB atau userData produksi, nol perubahan konfigurasi Agent Workflow, dan nol paparan API Key di log maupun laporan.',
+                    )}
+                  </li>
+                </ul>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer', marginBottom: 8 }}>
+                  <input
+                    type="checkbox"
+                    data-testid="dev-live-validation-consent-checkbox"
+                    checked={liveValConsentChecked}
+                    onChange={(e) => setLiveValConsentChecked(e.target.checked)}
+                  />
+                  {tr(
+                    'I understand and approve sending synthetic documents to Gemini API using my active in-memory credential.',
+                    'Saya memahami dan menyetujui pengiriman dokumen sintetis ke Gemini API menggunakan credential aktif di memori.',
+                  )}
+                </label>
+                <div className="row gap">
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    data-testid="dev-live-validation-approve-btn"
+                    disabled={!liveValConsentChecked || runningLiveVal}
+                    onClick={async () => {
+                      setShowLiveValConsent(false);
+                      setRunningLiveVal(true);
+                      setLiveValErr('');
+                      setLiveValReport(null);
+                      try {
+                        const rep = await runIsolatedLiveGeminiValidation(ai, {
+                          userConsentConfirmed: true,
+                          onProgress: (label) => setLiveValStage(label),
+                        });
+                        setLiveValReport(rep);
+                      } catch (err) {
+                        setLiveValErr(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setRunningLiveVal(false);
+                        setLiveValStage('');
+                      }
+                    }}
+                  >
+                    {tr('Approve & Run Live Validation', 'Setujui & Jalankan Validasi Live')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    data-testid="dev-live-validation-cancel-btn"
+                    onClick={() => {
+                      setShowLiveValConsent(false);
+                      setLiveValConsentChecked(false);
+                    }}
+                  >
+                    {tr('Cancel', 'Batal')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {runningLiveVal && liveValStage && (
+              <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+                {liveValStage}
+              </div>
+            )}
+
+            {liveValErr && (
+              <div style={{ marginTop: 8, fontSize: 12, color: '#dc2626' }}>
+                ⚠️ {liveValErr}
+              </div>
+            )}
+
+            {liveValReport && (
+              <div className="stack" style={{ marginTop: 10, gap: 6, fontSize: 12 }} data-testid="dev-live-validation-report">
+                <div className="row between wrap gap">
+                  <b>
+                    {tr('Validation Summary', 'Ringkasan Validasi')} · {liveValReport.requestAccounting.actualModel}
+                  </b>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(liveValReport.sanitizedMarkdownSummary);
+                      toast(tr('Sanitized report copied', 'Laporan tersanitasi disalin'));
+                    }}
+                  >
+                    {tr('Copy Sanitized Report', 'Salin Laporan Tersanitasi')}
+                  </button>
+                </div>
+                <div className="muted">
+                  Requests: {liveValReport.requestAccounting.totalRequests} ({liveValReport.requestAccounting.succeededRequests} ok,{' '}
+                  {liveValReport.requestAccounting.failedRequests} failed, {liveValReport.requestAccounting.totalRetries} retries,{' '}
+                  {liveValReport.requestAccounting.totalLatencyMs}ms, {liveValReport.requestAccounting.totalTokens} tokens)
+                </div>
+                <div>1. Live API Connectivity: <b>{liveValReport.connectivity.status.toUpperCase()}</b> — {liveValReport.connectivity.detail}</div>
+                <div>2. Live Gemini Extraction Quality: <b>{liveValReport.extractionQuality.status.toUpperCase()}</b></div>
+                <div>3. Schema Validation: <b>{liveValReport.schemaValidation.status.toUpperCase()}</b> ({liveValReport.schemaValidation.checksPassed}/{liveValReport.schemaValidation.checksTotal})</div>
+                <div>4. Workflow Core Integration: <b>{liveValReport.workflowCoreIntegration.status.toUpperCase()}</b> — {liveValReport.workflowCoreIntegration.detail}</div>
+                <div>5. B4 Organizational Retrieval: <b>{liveValReport.b4OrganizationalRetrieval.status.toUpperCase()}</b> — {liveValReport.b4OrganizationalRetrieval.detail}</div>
+                <div>6. B5 Conflict Detection: <b>{liveValReport.b5ConflictDetection.status.toUpperCase()}</b> — {liveValReport.b5ConflictDetection.detail}</div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="row between" style={{ marginTop: 14 }}>
           <small className="muted">{tr('Settings are saved automatically.', 'Pengaturan tersimpan otomatis.')}</small>

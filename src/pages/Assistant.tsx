@@ -4,12 +4,23 @@ import { uid, useStore, useT, useWorkspace } from '../store';
 import { Badge, useToast } from '../ui';
 import { IconArrow, IconPlus, IconSpark } from '../icons';
 import { projectHome } from '../Shell';
+import { CompanyLogo } from '../components/CompanyLogo';
 import { resolveAiSettings } from '../ai/service';
 import { useAgentRunner } from '../ai/agent/runner';
 import { BuddyMood, PixelBuddy } from '../ai/PixelBuddy';
+import { SpriteCharacter } from '../ai/characters/SpriteCharacter';
 import { fmtMs } from '../ai/perf';
 import { detectPresentationIntent } from '../ai/presentation';
 import { PresentationWorkspaceModal } from '../ai/presentation/PresentationWorkspaceModal';
+import { FinalApprovalModal } from '../ai/finalApproval/FinalApprovalModal';
+import { getFinalApprovalSummary } from '../ai/finalApproval/finalApprovalEngine';
+import { ChangeProposalCard, AppliedChangeBar } from '../ai/agent/ChangeProposalCard';
+import {
+  applyProposedChangeSet,
+  rejectProposedChangeSet,
+  rollbackAppliedChange,
+} from '../ai/agent/changeProposalEngine';
+import { getActiveDossierVersion, type DossierVersion } from '../ai/companyKnowledge';
 
 export function AssistantPage() {
   const { state, update } = useStore();
@@ -36,12 +47,138 @@ export function AssistantPage() {
     bindProjectToSession,
     sendInstruction,
     stopAgent,
+    pendingFinalApprovalProjectId,
+    openFinalApprovalPrompt,
+    dismissFinalApprovalPrompt,
   } = useAgentRunner();
 
   const [presWsOpen, setPresWsOpen] = useState(false);
   const [presWsInitId, setPresWsInitId] = useState<string | undefined>(undefined);
   const [presWsInitInstr, setPresWsInitInstr] = useState<string | undefined>(undefined);
+  const [activeApprovedDossier, setActiveApprovedDossier] = useState<DossierVersion | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const cid = ws.activeCompanyId;
+    if (!cid) {
+      setActiveApprovedDossier(null);
+      return;
+    }
+    getActiveDossierVersion(cid)
+      .then((res) => {
+        if (!alive) return;
+        setActiveApprovedDossier(res.ok ? res.data.activeVersion : null);
+      })
+      .catch(() => {
+        if (alive) setActiveApprovedDossier(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [ws.activeCompanyId]);
+  const [rollbackErrors, setRollbackErrors] = useState<Record<string, string>>({});
   const inputLooksLikePresentation = input.trim().length > 6 && detectPresentationIntent(input, false).matched;
+
+  const handleApplyProposal = (
+    messageId: string,
+    opts: {
+      authorizeArahkanOverride: boolean;
+      authorizeFinalizedEdit: boolean;
+      authorizeBudgetOverCeiling: boolean;
+      selectedItemIds?: string[];
+    },
+  ) => {
+    if (!activeSession) return;
+    const msg = activeSession.messages.find((x) => x.id === messageId);
+    const prop = msg?.proposedChangeSet;
+    if (!prop) return;
+    const targetProj = state.projects.find((p) => p.id === prop.projectId);
+    if (!targetProj) {
+      toast(tr('Target project not found.', 'Proyek target tidak ditemukan.'));
+      return;
+    }
+    const res = applyProposedChangeSet(targetProj, prop, { ...opts, lang });
+    if (!res.ok || !res.nextProject || !res.updatedProposal || !res.record) {
+      toast(res.error || tr('Failed to apply proposal.', 'Gagal menerapkan proposal.'));
+      return;
+    }
+    update((s) => {
+      const pIdx = s.projects.findIndex((p) => p.id === targetProj.id);
+      if (pIdx >= 0) s.projects[pIdx] = res.nextProject!;
+      const sess = (s.agentSessions || []).find((as) => as.id === activeSession.id);
+      const targetMsg = sess?.messages.find((x) => x.id === messageId);
+      if (targetMsg) {
+        targetMsg.proposedChangeSet = res.updatedProposal;
+        targetMsg.appliedChangeRecord = res.record;
+      }
+    });
+    toast(
+      res.postFinalChangedSections && res.postFinalChangedSections.length > 0
+        ? tr(
+            `Changes applied. Post-final re-approval needed for: ${res.postFinalChangedSections.join(', ')}`,
+            `Perubahan diterapkan. Persetujuan ulang pasca-final diperlukan untuk: ${res.postFinalChangedSections.join(', ')}`,
+          )
+        : tr('Changes applied and validated by Workflow Core.', 'Perubahan diterapkan dan divalidasi oleh Workflow Core.'),
+    );
+  };
+
+  const handleRejectProposal = (messageId: string) => {
+    if (!activeSession) return;
+    update((s) => {
+      const sess = (s.agentSessions || []).find((as) => as.id === activeSession.id);
+      const targetMsg = sess?.messages.find((x) => x.id === messageId);
+      if (targetMsg?.proposedChangeSet) {
+        targetMsg.proposedChangeSet = rejectProposedChangeSet(targetMsg.proposedChangeSet);
+      }
+    });
+    toast(tr('Proposal rejected. No project data was modified.', 'Proposal ditolak. Tidak ada data proyek yang diubah.'));
+  };
+
+  const handleUndoApplied = (messageId: string) => {
+    if (!activeSession) return;
+    const msg = activeSession.messages.find((x) => x.id === messageId);
+    const rec = msg?.appliedChangeRecord;
+    if (!rec) return;
+    const targetProj = state.projects.find((p) => p.id === rec.projectId);
+    if (!targetProj) {
+      toast(tr('Target project not found.', 'Proyek target tidak ditemukan.'));
+      return;
+    }
+    const rb = rollbackAppliedChange(targetProj, rec, lang);
+    if (!rb.ok || !rb.nextProject || !rb.updatedRecord) {
+      setRollbackErrors((prev) => ({ ...prev, [messageId]: rb.error || tr('Rollback blocked due to conflict.', 'Rollback diblokir karena konflik.') }));
+      toast(rb.error || tr('Rollback refused to protect newer edits.', 'Rollback ditolak untuk melindungi perubahan terbaru.'));
+      return;
+    }
+    setRollbackErrors((prev) => {
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+    update((s) => {
+      const pIdx = s.projects.findIndex((p) => p.id === targetProj.id);
+      if (pIdx >= 0) s.projects[pIdx] = rb.nextProject!;
+      const sess = (s.agentSessions || []).find((as) => as.id === activeSession.id);
+      const targetMsg = sess?.messages.find((x) => x.id === messageId);
+      if (targetMsg) {
+        targetMsg.appliedChangeRecord = rb.updatedRecord;
+        if (targetMsg.proposedChangeSet) {
+          targetMsg.proposedChangeSet = {
+            ...targetMsg.proposedChangeSet,
+            status: 'rolled_back',
+            rolledBackAt: rb.updatedRecord!.rolledBackAt,
+          };
+        }
+      }
+    });
+    toast(tr('Rollback completed safely and recorded in project history.', 'Rollback berhasil dengan aman dan dicatat di riwayat proyek.'));
+  };
+
+  useEffect(() => {
+    setPresWsInitId(undefined);
+    setPresWsInitInstr(undefined);
+    setPresWsOpen(false);
+  }, [ws.activeCompanyId]);
 
   const fmtElapsed = (sec: number) => {
     const m = String(Math.floor(sec / 60)).padStart(2, '0');
@@ -99,9 +236,19 @@ export function AssistantPage() {
       <div className="agent-head">
         <div>
           <div className="row gap" style={{ gap: 10 }}>
-            <span className="ai-spark-badge">
-              <IconSpark />
-            </span>
+            {ws.activeCompany ? (
+              <CompanyLogo
+                companyId={ws.activeCompany.id}
+                companyName={ws.activeCompany.name}
+                logoUpdatedAt={ws.activeCompany.logo?.updatedAt}
+                size="md"
+                variant="square"
+              />
+            ) : (
+              <span className="ai-spark-badge">
+                <IconSpark />
+              </span>
+            )}
             <div>
               <h1 style={{ margin: 0, fontSize: 22 }}>{tr('Workflow Agent', 'Workflow Agent')}</h1>
               <small className="muted">
@@ -147,11 +294,53 @@ export function AssistantPage() {
             ))}
           </select>
 
-          {boundProject && (
-            <Link to={projectHome(boundProject)} className="btn ghost sm">
-              {tr('Open Project', 'Buka Proyek')} <IconArrow />
+          {activeApprovedDossier && (
+            <Link
+              to="/company-knowledge"
+              data-testid="agent-active-dossier-pill"
+              title={`${activeApprovedDossier.primaryCompanyName} (${activeApprovedDossier.subjectCompanyKey}) · ${activeApprovedDossier.dossierVersionId} · Approved ${activeApprovedDossier.approvedAt}`}
+              style={{
+                fontSize: 11.5,
+                fontWeight: 600,
+                padding: '4px 9px',
+                borderRadius: 7,
+                background: '#ECFDF5',
+                color: '#065F46',
+                border: '1px solid #A7F3D0',
+                textDecoration: 'none',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {tr(
+                `Dossier v${activeApprovedDossier.versionNumber} · Read-Only`,
+                `Dossier v${activeApprovedDossier.versionNumber} · Baca-Saja`,
+              )}
             </Link>
           )}
+
+          {boundProject && (() => {
+            const fa = getFinalApprovalSummary(boundProject);
+            return (
+              <>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  data-testid="btn-assistant-final-approval"
+                  disabled={running}
+                  onClick={() => openFinalApprovalPrompt(boundProject.id)}
+                >
+                  {fa.isFinal
+                    ? tr('✓ Finalized', '✓ Final')
+                    : fa.pendingCount > 0
+                      ? tr(`Final Approval (${fa.pendingCount})`, `Final Approval (${fa.pendingCount})`)
+                      : tr('Finalize Project', 'Finalisasi Proyek')}
+                </button>
+                <Link to={projectHome(boundProject)} className="btn ghost sm">
+                  {tr('Open Project', 'Buka Proyek')} <IconArrow />
+                </Link>
+              </>
+            );
+          })()}
 
           <button
             type="button"
@@ -225,6 +414,7 @@ export function AssistantPage() {
                 mood={mood}
                 bubbleText={bubble}
                 onPoke={clearBuddyLine}
+                uxPhase={uxPhase}
               />
             );
           })()}
@@ -625,6 +815,28 @@ export function AssistantPage() {
                         )
                       )}
 
+                      {m.proposedChangeSet && (
+                        <ChangeProposalCard
+                          proposal={m.proposedChangeSet}
+                          lang={lang}
+                          onApply={(opts) => handleApplyProposal(m.id, opts)}
+                          onReject={() => handleRejectProposal(m.id)}
+                          onRevise={(prefix) => {
+                            setInput(prefix);
+                            composerRef.current?.focus();
+                          }}
+                        />
+                      )}
+
+                      {m.appliedChangeRecord && (
+                        <AppliedChangeBar
+                          record={m.appliedChangeRecord}
+                          lang={lang}
+                          conflictError={rollbackErrors[m.id]}
+                          onUndo={() => handleUndoApplied(m.id)}
+                        />
+                      )}
+
                       {m.role === 'assistant' && boundProject && (
                         <div className="row gap wrap" style={{ marginTop: 10 }}>
                           <Link to={`/planning/${boundProject.id}/assessment`} className="btn ghost sm">
@@ -664,8 +876,16 @@ export function AssistantPage() {
                     <div className="agent-msg-bubble agent-live-box">
                       {/* STATE 1: MESSAGE RECEIVED / WORKING HEADER */}
                       <div className="row between" style={{ marginBottom: 8 }}>
-                        <div className="row gap" style={{ gap: 8 }}>
-                          <span className="ux-pulse-dot" aria-hidden="true" />
+                        <div className="row gap" style={{ gap: 8, alignItems: 'center' }}>
+                          <SpriteCharacter
+                            characterId="c3_poporing"
+                            action="working"
+                            scale={1}
+                            maxWidth={30}
+                            maxHeight={26}
+                            testId="agent-live-hopping-poring"
+                            fallback={<span className="ux-pulse-dot" aria-hidden="true" />}
+                          />
                           <div>
                             <b style={{ fontSize: 13 }} data-testid="agent-live-phase-label">
                               {uxPhase === 'message_received'
@@ -870,6 +1090,14 @@ export function AssistantPage() {
           });
         }}
       />
+      {(() => {
+        const faProj = pendingFinalApprovalProjectId
+          ? (state.projects || []).find((x) => x.id === pendingFinalApprovalProjectId)
+          : undefined;
+        return faProj ? (
+          <FinalApprovalModal project={faProj} onClose={dismissFinalApprovalPrompt} />
+        ) : null;
+      })()}
     </div>
   );
 }

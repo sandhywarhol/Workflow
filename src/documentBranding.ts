@@ -245,10 +245,18 @@ export function buildElectronPdfFooterTemplate(
       ? 'Halaman <span class="pageNumber"></span> dari <span class="totalPages"></span>'
       : 'Page <span class="pageNumber"></span> of <span class="totalPages"></span>';
 
+  const logoImgHtml =
+    seg.logoDataUrl && seg.logoDataUrl.startsWith('data:image/')
+      ? `<img src="${seg.logoDataUrl}" style="height:14px;max-width:56px;object-fit:contain;margin-right:6px;flex-shrink:0;" />`
+      : '';
+
   const leftHtml = seg.hasIdentity
-    ? `<div style="display:flex;flex-direction:column;gap:1px;max-width:46%;overflow:hidden;">
-        ${seg.leftPrimary ? `<span style="font-weight:600;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(seg.leftPrimary)}</span>` : ''}
-        ${seg.leftSecondary ? `<span style="color:#64748b;font-size:7pt;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(seg.leftSecondary)}</span>` : ''}
+    ? `<div style="display:flex;align-items:center;max-width:48%;overflow:hidden;">
+        ${logoImgHtml}
+        <div style="display:flex;flex-direction:column;gap:1px;min-width:0;overflow:hidden;">
+          ${seg.leftPrimary ? `<span style="font-weight:600;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(seg.leftPrimary)}</span>` : ''}
+          ${seg.leftSecondary ? `<span style="color:#64748b;font-size:7pt;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(seg.leftSecondary)}</span>` : ''}
+        </div>
       </div>`
     : `<div></div>`;
 

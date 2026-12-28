@@ -82,10 +82,24 @@ import {
 } from '../knowledge/rag';
 import {
   assembleKnowledgeContext,
+  buildFlowCKnowledgeAttribution,
   formatCompanyKnowledgePromptBlock,
   type CompanyKnowledgeState,
 } from '../companyKnowledge';
-import { RetrievedReference, retrieveRelevantContext, summarizeActiveProject } from './context';
+import {
+  RetrievedReference,
+  resolveTargetProject,
+  retrieveRelevantContext,
+  summarizeActiveProject,
+} from './context';
+import {
+  buildPhase2ModePromptAddon,
+  buildPhase3ProposalPromptAddon,
+  classifyOperatingMode,
+  parsePhase3ProposalResponse,
+} from './projectModes';
+import { tryDirectProjectEdit } from './directEditEngine';
+import { buildFlowBAppliedChangeRecord } from './changeProposalEngine';
 import { classifyTaskComplexity, routeModelTask } from './router';
 import { recordPerfEntry } from '../perf';
 import {
@@ -110,6 +124,7 @@ export interface OrchestratorRunParams {
   /** Optional explicit clarification ID when user replies directly to a specific question */
   replyToClarificationId?: string;
   projects: Project[];
+  storyboards?: import('../../types').Storyboard[];
   knowledgeDocs?: KnowledgeDoc[];
   knowledgeChunks?: KnowledgeChunk[];
   /** Optional isolated Company Knowledge state (never merged with Professional Knowledge) */
@@ -245,9 +260,20 @@ export function detectIntent(
   const trimmed = instruction.trim();
   const lower = trimmed.toLowerCase();
 
-  // Explicit project-creation commands (Indonesian & English)
-  const explicitCreate =
-    /\b(project\s+creation|(?:buatkan|buat|membuat|bikin|buatin)(?:\s+saya)?\s+(?:proyek|project|proposal|project\s+plan|rencana\s+proyek|campaign|kampanye)|susun(?:kan)?\s+(?:proyek|project|proposal|project\s+plan|rencana\s+proyek)|kembangkan\s+(?:proyek|project)\s+ini\s+menjadi\s+(?:project\s+plan|proposal)|mulai\s+(?:proyek|project|kampanye|campaign)(?:\s+baru)?|start\s+(?:a\s+)?(?:new\s+)?(?:project|proposal|campaign)|proyek\s+baru|project\s+baru|create\s+(?:a\s+)?(?:new\s+)?(?:project|proposal|campaign)|new\s+project|kampanye\s+baru|campaign\s+baru|new\s+campaign|new\s+proposal)\b/i.test(
+  // Compositional intent classification (replaces fragile fixed-distance word-count regexes):
+  // 1) Explicit creation action (Indonesian & English)
+  const hasCreationAction =
+    /\b(project\s+creation|buatkan|buat|membuat|bikin|buatin|susun|susunkan|create|draft|start|mulai|kembangkan\s+(?:proyek|project)\s+ini\s+menjadi|proyek\s+baru|project\s+baru|kampanye\s+baru|campaign\s+baru|new\s+project|new\s+campaign|new\s+proposal)\b/i.test(
+      lower,
+    );
+  // 2) Explicit creatable Workflow artifact (project, proposal, campaign, or execution work plan)
+  const hasCreatableArtifact =
+    /\b(proyek|project|proposal|campaign|kampanye|project\s+plan|rencana\s+proyek|rencana\s+kerja|work\s+plan|execution\s+plan)\b/i.test(
+      lower,
+    );
+  // 3) Pure advisory / diagnostic / conditional-strategy framing must stay in consultation (Flow C)
+  const isAdvisoryStrategyOrDiagnostic =
+    /\b(rekomendasi\s+strategi|strategi\s+kampanye\s+menggunakan|jika\s+kita\s+merancang|diagnosa|diagnosis|evaluasi\s+apakah|apakah\s+.*\s+(?:perlu|butuh|siap|layak)|should\s+we|do\s+we\s+need)\b/i.test(
       lower,
     );
 
@@ -257,9 +283,15 @@ export function detectIntent(
       lower,
     );
 
-  // Analytical, diagnostic, strategic, and decision-oriented intent
+  // Analytical, diagnostic, strategic, optimization (when active project exists), and decision-oriented intent
+  const explicitOptimizeActive =
+    Boolean(activeProject) &&
+    /\b(optimalkan|optimasi|optimize|optimization|rekomendasi(?:kan)?\s+(?:perbaikan|perubahan|optimasi|peningkatan)|saran(?:kan)?\s+(?:perbaikan|perubahan)|propose\s+(?:improvements?|changes?)|usulkan\s+(?:perbaikan|perubahan)|peluang\s+perbaikan|prioritas\s+perbaikan|revisi\s+proposal\s+perubahan)\b/i.test(
+      lower,
+    );
   const explicitAnalyze =
-    /\b(analisis|analisa|diagnosa|diagnosis|mendiagnosa|diagnose|review|tinjau|periksa|cek|evaluasi|ringkas|summarize|analyze|analyse|evaluate|explain|inspect|assess|what\s+is\s+missing|apa\s+yang\s+kurang|apa\s+yang\s+perlu|apa\s+saja|apa\s+perbedaan|apa\s+(?:kelemahan|kekuatan|masalah|hambatan|risiko|peluang|penyebab|akar\s+masalah)|kelemahan|kekuatan|jelaskan|bandingkan|compare|mengapa|kenapa|why|bagaimana|how\s+(?:to|do|should|can)|what\s+(?:should|are|is)|selama\s+jeda|usulkan\s+aktivitas|rekomendasikan|rekomendasi|sarankan|recommend|suggest|advise|checklist|panduan|apakah|keputusan|justifikasi|kelayakan|intervensi|prioritas(?:nya)?|perlu\s+(?:atau\s+tidak|tidaknya)|butuh\s+(?:campaign|kampanye)|siap\s+(?:melakukan|menjalankan)|identifikasi\s+(?:masalah|peluang|risiko|gap|kesenjangan)|pisahkan\s+(?:secara\s+tegas|antara)|strategi\s+(?:pemasaran|marketing|bisnis|brand)|should\s+we|do\s+we\s+need|feasibility|prioritize)\b/i.test(
+    explicitOptimizeActive ||
+    /\b(analisis|analisa|diagnosa|diagnosis|mendiagnosa|diagnose|audit|mengaudit|monitoring|pantau|memantau|monitor|progres|progress|kesehatan\s+proyek|project\s+health|rangkum|summary|temukan\s+(?:inkonsistensi|masalah|risiko|kekurangan)|find\s+(?:missing|inconsistenc|issue|risk|gap)|inconsistenc|inkonsistensi|status\s+(?:eksekusi|proyek|project|milestone|deliverable|budget|kpi)|review|tinjau|periksa|cek|evaluasi|ringkas|summarize|analyze|analyse|evaluate|explain|inspect|assess|what\s+is\s+missing|apa\s+yang\s+kurang|apa\s+yang\s+perlu|apa\s+saja|apa\s+perbedaan|apa\s+(?:kelemahan|kekuatan|masalah|hambatan|risiko|peluang|penyebab|akar\s+masalah)|kelemahan|kekuatan|jelaskan|bandingkan|compare|mengapa|kenapa|why|bagaimana|how\s+(?:to|do|should|can)|what\s+(?:should|are|is)|selama\s+jeda|usulkan\s+aktivitas|rekomendasikan|rekomendasi|sarankan|recommend|suggest|advise|checklist|panduan|apakah|keputusan|justifikasi|kelayakan|intervensi|prioritas(?:nya)?|perlu\s+(?:atau\s+tidak|tidaknya)|butuh\s+(?:campaign|kampanye)|siap\s+(?:melakukan|menjalankan)|identifikasi\s+(?:masalah|peluang|risiko|gap|kesenjangan)|pisahkan\s+(?:secara\s+tegas|antara)|strategi\s+(?:pemasaran|marketing|bisnis|brand)|should\s+we|do\s+we\s+need|feasibility|prioritize)\b/i.test(
       lower,
     );
 
@@ -279,9 +311,27 @@ export function detectIntent(
       lower,
     );
 
-  if (explicitCreate && !isInterrogativeOrDecisionFraming) return 'create_project';
+  const explicitCreate = hasCreationAction && hasCreatableArtifact && !isAdvisoryStrategyOrDiagnostic;
+
+  if (explicitCreate && !isInterrogativeOrDecisionFraming && !explicitAnalyze) return 'create_project';
+  // Allow explicit creation even if an active project exists when user clearly asks to create a NEW project/proposal
+  if (
+    explicitCreate &&
+    !isInterrogativeOrDecisionFraming &&
+    /\b(proyek\s+baru|project\s+baru|new\s+project|new\s+proposal|new\s+campaign|kampanye\s+baru|campaign\s+baru|buatkan\s+proposal|create\s+proposal)\b/i.test(
+      lower,
+    )
+  ) {
+    return 'create_project';
+  }
 
   if (activeProject) {
+    const isAmbiguousFiller =
+      /^(?:tolong|bantu|help|gimana|bagaimana|status|cek|check|ok|oke|hmm|halo|hello|hi|hai|ya|lanjut)\s*[?!.]*$/i.test(
+        trimmed,
+      );
+    if (isAmbiguousFiller) return 'analyze_or_chat';
+    if (explicitOptimizeActive) return 'analyze_or_chat';
     if ((startsInterrogative || hasQuestionMark) && !explicitUpdate) return 'analyze_or_chat';
     if (explicitAnalyze && !explicitUpdate) return 'analyze_or_chat';
     if (explicitUpdate) return 'update_project';
@@ -567,19 +617,53 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
     if (currentReqId) void cancelAiGeneration(currentReqId);
   });
 
-  const activeProject = params.activeProjectId
-    ? params.projects.find((p) => p.id === params.activeProjectId)
-    : undefined;
+  const resolution = resolveTargetProject({
+    instruction: params.instruction,
+    projects: params.projects,
+    activeProjectId: params.activeProjectId,
+    activeCompanyId: params.activeCompanyId,
+  });
+
+  // Safe project resolution guard: NEVER silently switch project context or guess among ambiguous matches
+  const prelimIntent = detectIntent(params.instruction, resolution.project);
+  if (
+    prelimIntent !== 'create_project' &&
+    (resolution.status === 'ambiguous' || resolution.status === 'switch_confirmation_needed')
+  ) {
+    const names = resolution.candidates.map((c, idx) => `${idx + 1}. **${c.name}** (${c.status})`).join('\n');
+    const msg =
+      resolution.status === 'switch_confirmation_needed' && resolution.matchedProject && resolution.project
+        ? tr(
+            `You currently have **"${resolution.project.name}"** selected, but your message references **"${resolution.matchedProject.name}"**.\n\nTo avoid accidentally changing the wrong project, please select **"${resolution.matchedProject.name}"** in the Context selector above (or confirm you want to stay on "${resolution.project.name}").`,
+            `Konteks proyek aktif saat ini adalah **"${resolution.project.name}"**, namun pesan Anda merujuk ke **"${resolution.matchedProject.name}"**.\n\nAgar tidak salah mengubah konteks proyek, silakan pilih **"${resolution.matchedProject.name}"** pada pemilih Context di atas (atau konfirmasi jika ingin tetap di "${resolution.project.name}").`,
+          )
+        : tr(
+            `Multiple projects in this workspace match your message:\n\n${names}\n\nPlease select the specific project in the Context selector above or mention its full name so I can inspect the right one.`,
+            `Ada beberapa proyek di workspace ini yang cocok dengan pesan Anda:\n\n${names}\n\nSilakan pilih proyek yang dimaksud pada pemilih Context di atas atau sebutkan nama lengkapnya agar saya memeriksa proyek yang tepat.`,
+          );
+    return {
+      ok: true,
+      projectId: resolution.project?.id,
+      assistantMessage: {
+        id: `res_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        ts: new Date().toISOString(),
+        content: msg,
+      },
+    };
+  }
+
+  const activeProject = resolution.status === 'resolved' ? resolution.project : undefined;
 
   // Presentation Generator v1 intercept:
   // Check whether the user is requesting a new presentation or revising an existing presentation
-  // in this session. Runs before Flow A/B/C so presentation requests never create stray projects.
+  // in this session (strictly scoped to the active company). Runs before Flow A/B/C so presentation requests never create stray projects.
   const mayBePresentation = detectPresentationIntent(params.instruction, true);
   if (mayBePresentation.matched) {
     let existingPres = undefined;
     try {
       const presState = await loadPresentationsState();
-      existingPres = getLatestPresentationForSession(presState, params.sessionId);
+      existingPres = getLatestPresentationForSession(presState, params.sessionId, params.activeCompanyId);
     } catch {
       existingPres = undefined;
     }
@@ -748,12 +832,6 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
         .trim()
     : '';
   const activeProjCls = activeProject ? classifyRetrievalContext(activeProjText) : undefined;
-  const crossIndustryConsult =
-    intent === 'analyze_or_chat' &&
-    Boolean(instrCls.industry) &&
-    Boolean(activeProjCls?.industry) &&
-    instrCls.industry !== activeProjCls?.industry;
-
   const activeProjKeywords = activeProject
     ? activeProject.name
       .toLowerCase()
@@ -766,11 +844,53 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
     /\b(proyek\s+ini|project\s+ini|kampanye\s+ini|campaign\s+ini|proyek\s+aktif|active\s+project|draft\s+ini|proposal\s+ini|jadwal\s+proyek|timeline|shooting|syuting|pra-?produksi|pre-?production|selama\s+jeda|gap\s+jadwal|budget\s+proyek|deliverables?\s+proyek)\b/i.test(
       instrLow,
     );
+  const crossIndustryConsult =
+    intent === 'analyze_or_chat' &&
+    !mentionsActiveProjName &&
+    !mentionsProjectScopedTerms &&
+    Boolean(instrCls.industry) &&
+    Boolean(activeProjCls?.industry) &&
+    instrCls.industry !== activeProjCls?.industry;
+
+  // Phase 2 & Phase 3 Operating Mode Classification
+  const modeResult = classifyOperatingMode(params.instruction, activeProject, intent, crossIndustryConsult);
+  const isPhase3ProposalMode =
+    Boolean(activeProject) &&
+    (modeResult.mode === 'recommend_improvements' || modeResult.mode === 'optimize_project');
+  const isPhase2ReadOnlyMode =
+    Boolean(activeProject) &&
+    (modeResult.mode === 'understand_project' ||
+      modeResult.mode === 'audit_project' ||
+      modeResult.mode === 'monitor_project');
+
+  // Ambiguous short prompt guard (0 LLM calls, 0 mutations): ask for clarification instead of guessing
+  if (intent === 'analyze_or_chat' && modeResult.ambiguous) {
+    const clarifyMsg = activeProject
+      ? tr(
+          `Your request is too brief for me to know what you'd like to do with **${activeProject.name}**. Please let me know if you want me to:\n- **Understand / Summarize** a specific section (brief, strategy, deliverables, KPIs, budget, timeline, team)\n- **Audit** the project (validation issues, risks, inconsistencies, missing data)\n- **Monitor** execution progress (progress, delays, budget variance, deliverables, KPIs)\n- **Update** a specific field (please state the exact change)`,
+          `Instruksi Anda masih terlalu singkat sehingga saya belum yakin tindakan apa yang diinginkan untuk proyek **${activeProject.name}**. Silakan pilih atau jelaskan apakah Anda ingin:\n- **Memahami / Merangkum** bagian tertentu (brief, strategi, deliverable, KPI, budget, timeline, tim)\n- **Mengaudit** proyek (temuan validasi, risiko, inkonsistensi, data belum lengkap)\n- **Memantau (Monitoring)** progres eksekusi (progres, keterlambatan, realisasi budget, deliverable, KPI)\n- **Mengubah** data tertentu (sebutkan perubahan spesifiknya)`,
+        )
+      : tr(
+          `Your request is too brief for me to know how to help. Please describe whether you want to create a new project, consult on a campaign/creative strategy, or select an existing project to inspect, audit, or monitor.`,
+          `Instruksi Anda masih terlalu singkat. Silakan jelaskan apakah Anda ingin membuat proyek baru, berkonsultasi mengenai strategi kampanye/kreatif, atau memilih proyek yang sudah ada untuk dipahami, diaudit, atau dipantau.`,
+        );
+    return {
+      ok: true,
+      projectId: activeProject?.id,
+      assistantMessage: {
+        id: uid(),
+        role: 'assistant',
+        ts: new Date().toISOString(),
+        content: clarifyMsg,
+        tasks: [],
+      },
+    };
+  }
   const sameIndustryAsActive = Boolean(instrCls.industry) && instrCls.industry === activeProjCls?.industry;
   const useActiveProjectInFlowC =
     Boolean(activeProject) &&
     !crossIndustryConsult &&
-    (mentionsActiveProjName || mentionsProjectScopedTerms || sameIndustryAsActive);
+    (isPhase2ReadOnlyMode || isPhase3ProposalMode || mentionsActiveProjName || mentionsProjectScopedTerms || sameIndustryAsActive);
 
   // Place active project identity/industry context BEFORE the follow-up instruction so Flow B
   // never loses the project's industry metadata to query truncation.
@@ -783,6 +903,7 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
     params.projects,
     params.activeProjectId,
     params.aiSettings.contextRetrieval ?? true,
+    params.activeCompanyId,
   );
 
   // Read-only Deterministic Inspection path (0 LLM calls, 0 project mutations, 0 commits):
@@ -790,13 +911,15 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
   // "Cek ulang jadwal.", "Validasi ulang." WITHOUT altering canonical facts, Project Start, activities, or milestones.
   const isReadOnlyInspection =
     intent === 'analyze_or_chat' &&
-    Boolean(activeProject?.proposal.facts) &&
+    Boolean(activeProject) &&
     !clarBinding.hasBoundAnswers &&
     extNow.fieldCount === 0 &&
+    modeResult.mode !== 'audit_project' &&
+    modeResult.mode !== 'monitor_project' &&
     /\b(periksa|cek\s+(?:ulang|aktivitas|jadwal|konflik|timeline|validasi|tanggal)|validasi(?:\s+ulang)?|inspect)\b/i.test(
       params.instruction,
     ) &&
-    !/\b(evaluasi|jelaskan|analisis|analisa|bandingkan|mengapa|kenapa|bagaimana|usulkan|sarankan|rekomendasikan|explain|analyze|analyse|why|how|suggest|recommend)\b/i.test(
+    !/\b(evaluasi|jelaskan|analisis|analisa|bandingkan|mengapa|kenapa|bagaimana|usulkan|sarankan|rekomendasikan|audit|monitoring|progres|progress|ringkas|rangkum|kesehatan\s+proyek|health|risiko|risk|explain|analyze|analyse|why|how|suggest|recommend)\b/i.test(
       params.instruction,
     ) &&
     params.instruction.length < 400;
@@ -1050,6 +1173,7 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
           totalMs: Date.now() - tTurnStart,
           ok: true,
         };
+        const corrRecord = buildFlowBAppliedChangeRecord(beforeCorr, nextCorr, truthfulMsg, outLang);
         return {
           ok: true,
           projectId: activeProject.id,
@@ -1060,13 +1184,79 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
             content: truthfulMsg,
             completedSections: corrDiff.updatedSections.length ? corrDiff.updatedSections : undefined,
             batchClarification: corrBatch.batch,
+            appliedChangeRecord: corrRecord,
             perf,
           },
         };
       }
     }
 
-    // P0 Final Patch: Pre-LLM Unsupported Mutation Gate (e.g. PIC reassignment)
+    // Phase 3: Direct User-Requested Project Edit (PIC, Timeline, Budget allocation within constraints, Activity deliverable)
+    // Supports ARAHKAN, Workflow Agent, and Manual projects with ambiguity checks, ARAHKAN/Finalized guards, and Undo records.
+    const directRes = tryDirectProjectEdit(activeProject, params.instruction, outLang);
+    if (directRes.status === 'needs_clarification') {
+      return {
+        ok: true,
+        projectId: activeProject.id,
+        assistantMessage: {
+          id: uid(),
+          role: 'assistant',
+          ts: corrNow,
+          content: directRes.question,
+          tasks: [],
+        },
+      };
+    }
+    if (directRes.status === 'staged_for_approval') {
+      return {
+        ok: true,
+        projectId: activeProject.id,
+        assistantMessage: {
+          id: uid(),
+          role: 'assistant',
+          ts: corrNow,
+          content: `${directRes.reason}\n\n${tr('Review the before-and-after change proposal below and click **Apply Changes** to confirm, or **Reject** to keep the project unchanged.', 'Tinjau proposal perubahan sebelum-dan-sesudah di bawah lalu klik **Terapkan Perubahan** untuk menyetujui, atau **Tolak** untuk mempertahankan proyek tanpa perubahan.')}`,
+          proposedChangeSet: directRes.proposal,
+          tasks: [],
+        },
+      };
+    }
+    if (directRes.status === 'applied') {
+      const directCommit = await commitProjectAtomic(params, (st) => {
+        const idx = st.projects.findIndex((p) => p.id === activeProject.id);
+        if (idx >= 0) st.projects[idx] = JSON.parse(JSON.stringify(directRes.nextProject));
+      });
+      if (!directCommit.ok) {
+        return {
+          ok: false,
+          projectId: activeProject.id,
+          persistenceError: directCommit.error || 'Unknown persistence error',
+          assistantMessage: {
+            id: uid(),
+            role: 'assistant',
+            ts: corrNow,
+            content: tr(
+              `⛔ Direct edit failed to persist (${directCommit.error || 'storage error'}). Changes were NOT saved.`,
+              `⛔ Perubahan langsung gagal disimpan (${directCommit.error || 'storage error'}). Perubahan BELUM tersimpan.`,
+            ),
+          },
+        };
+      }
+      return {
+        ok: true,
+        projectId: activeProject.id,
+        assistantMessage: {
+          id: uid(),
+          role: 'assistant',
+          ts: corrNow,
+          content: directRes.summary,
+          appliedChangeRecord: directRes.record,
+          tasks: [],
+        },
+      };
+    }
+
+    // P0 Final Patch: Pre-LLM Unsupported Mutation Gate (e.g. unmapped fields)
     // Rejects unsupported conversational updates BEFORE calling Gemini — ZERO mutations, ZERO changeLog increments.
     const unsupportedCheck = detectUnsupportedConversationalUpdate(params.instruction, outLang);
     if (unsupportedCheck.unsupported) {
@@ -1397,9 +1587,14 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
   });
   const kbBlock = companyKbBlock ? `${baseKbBlock}\n\n${companyKbBlock}` : baseKbBlock;
   const guidelinesBlock = getAgentGuidelinesPromptBlock(params.knowledgeDocs || []);
-  const kbDetail = kbRes.citations.length
-    ? `${kbRes.citations.length} ${tr('sections', 'bagian')} · ${kbRes.cached ? 'Cached' : 'BM25/Keyword'} (${kbRes.elapsedMs}ms)`
-    : tr('No matching KB', 'Tidak ada KB cocok');
+  const kbAttribution = buildFlowCKnowledgeAttribution({
+    professionalCount: kbRes.citations.length,
+    assembledContext: assembledKb.context,
+    useActiveProject: Boolean(activeProject),
+    ragCached: kbRes.cached,
+    ragElapsedMs: kbRes.elapsedMs,
+  });
+  const kbDetail = tr(kbAttribution.uiDetailEn, kbAttribution.uiDetailId);
 
   const tasks: AgentTaskStep[] = [];
   const pushTasks = () => params.onTasksChange(tasks.map((t) => ({ ...t })));
@@ -1525,7 +1720,7 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
       aiSettings: routedSettings,
       modelOverride: route.model,
       numCtx: route.numCtx,
-      numPredict: Math.max(4096, route.numPredict),
+      numPredict: Math.max(6144, route.numPredict),
       think: route.think,
       temperature: route.temperature,
       maxRetries,
@@ -1537,8 +1732,9 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
       messages: [
         {
           role: 'system',
-          content: `You are Gemini, Workflow's Sole Autonomous AI Engine (Brain & Writer). ${langRule} ${noFabRule}
-ARCHITECTURE ROLE: You perform 100% of thinking, reasoning, strategic planning, structured field preparation, AND publication-ready narrative writing directly. Write clean, executive-grade prose directly in every narrative field; Workflow Core validates completeness, applies deterministic calculations, and persists canonically.
+          content: `You are Workflow Agent (powered by Gemini), acting from a Head Creative / Art Director execution perspective inside Creative Workflow. ${langRule} ${noFabRule}
+ROLE & EXECUTION MANDATE: You own creative concept development, campaign strategy, creative briefs, visual direction, content planning, production plans, deliverables, budgets, timelines, and operational execution—writing publication-ready narrative prose and structured fields directly while Workflow Core validates and persists canonically.
+ARAHKAN STRATEGIC ANCHOR RULE: When the brief contains [ROLE HANDOFF: ARAHKAN ...] or [APPROVED STRATEGIC DIRECTION] / [ARAHKAN TRACEABILITY], treat the approved strategic objectives, priorities, and KPI targets as locked strategic anchors. You may translate strategic KPIs into operational/creative KPIs, but NEVER independently alter approved strategic targets or facts.
 CRITICAL COMPLETENESS RULES:
 1. You MUST account for EVERY single field in the authoritative application form schema below. NEVER silently omit any field.
 2. Return ONLY one valid JSON object (no markdown) using this exact envelope:
@@ -2169,7 +2365,8 @@ Prepare the complete field-by-field JSON envelope accounting for EVERY field in 
       messages: [
         {
           role: 'system',
-          content: `You are Gemini, Workflow's Sole Autonomous AI Engine (Brain & Writer) updating an EXISTING project draft. Produce final, publication-ready narrative prose directly. ${langRule} ${noFabRule}
+          content: `You are Workflow Agent (powered by Gemini), acting from a Head Creative / Art Director execution perspective to update an EXISTING project draft. Produce final, publication-ready narrative prose directly. ${langRule} ${noFabRule}
+When the project originates from an approved ARAHKAN strategic handoff, preserve approved strategic objectives, priorities, and KPI targets as locked anchors (you may refine operational/creative KPIs and production execution without altering approved strategic targets unless explicitly instructed by the user).
 NEVER invent company history, brand facts, outlet facilities, thematic decor, promotional discounts, awards, or audience data as confirmed facts; prefix EVERY AI-recommended channel, promo mechanism (e.g. Early Bird/discount), facility/decor idea, or unverified assumption not in LOCKED USER FACTS with "[Proposed]", and flag missing info as [NEEDS_CONFIRMATION: ...]. Honor every LOCKED USER FACT exactly and do not change the language of untouched fields. If updating strategy (proposal.approach), cover Storytelling/Campaign Message, Creative Concept, Content Pillars, Content Formats & Deliverable Quantities, Visual Treatment, Channel Distribution, CTA & Conversion Mechanism (when commercial/campaign), Content Calendar / Publishing Cadence, Audience Strategy, and KPI & Measurement Plan.
 Only include fields in JSON that need to change based on the user's request (and check if strategy needs alignment). Return ONLY valid JSON with keys: updatedSections: string[], summary: string, impactNote: string, assessment?: {...}, proposal?: {...}, kpis?: [...], missingInfo?: string[].
 
@@ -2180,7 +2377,7 @@ ${updateSchemaPrompt}${guidelinesBlock}`,
         {
           role: 'user',
           // Note: summarizeActiveProject(activeProject) already includes LOCKED USER FACTS when present — avoid 2x duplication!
-          content: `Current Active Project:\n${summarizeActiveProject(activeProject)}${!activeProject.proposal.facts ? formatFactsBlock(runFacts) : ''}${kbBlock}\n\nUser Request:\n${params.instruction}\n\nReturn JSON patch for the active project. Apply relevant frameworks from the Knowledge Library references if helpful.`,
+          content: `Current Active Project:\n${summarizeActiveProject(activeProject, { storyboards: params.storyboards, lang: outLang })}${!activeProject.proposal.facts ? formatFactsBlock(runFacts) : ''}${kbBlock}\n\nUser Request:\n${params.instruction}\n\nReturn JSON patch for the active project. Apply relevant frameworks from the Knowledge Library references if helpful.`,
         },
       ],
     });
@@ -2574,6 +2771,7 @@ ${updateSchemaPrompt}${guidelinesBlock}`,
     );
     const updMissing = hasUpdBatchQ ? batchUpd!.flatMissingInfo : [];
 
+    const flowBRecord = buildFlowBAppliedChangeRecord(beforeLlmUpdate, freshUpd, truthfulBody, outLang);
     return {
       ok: true,
       projectId: activeProject.id,
@@ -2587,69 +2785,147 @@ ${updateSchemaPrompt}${guidelinesBlock}`,
         missingInfo: updMissing.length ? updMissing : undefined,
         batchClarification: batchUpd?.batch,
         knowledgeRefs: kbRes.citations.length ? kbRes.citations : undefined,
+        appliedChangeRecord: flowBRecord,
         perf,
       },
     };
   }
 
-  /* ==================== FLOW C: ANALYZE / CONSULTATION CHAT ==================== */
+  /* ==================== FLOW C: ANALYZE / CONSULTATION / PHASE 2 & PHASE 3 STAGED PROPOSALS ==================== */
+  const phase2Addon =
+    activeProject && isPhase3ProposalMode
+      ? buildPhase3ProposalPromptAddon(
+          modeResult.mode as 'recommend_improvements' | 'optimize_project',
+          activeProject,
+          outLang,
+          params.storyboards || [],
+        )
+      : activeProject && isPhase2ReadOnlyMode
+        ? buildPhase2ModePromptAddon(modeResult.mode, activeProject, outLang, params.storyboards || [])
+        : { deterministicBlock: '', instructionAddon: '' };
+
+  const flowCTaskLabel =
+    modeResult.mode === 'optimize_project'
+      ? tr('Preparing multi-section optimization proposal', 'Menyusun proposal optimasi multi-bagian')
+      : modeResult.mode === 'recommend_improvements'
+        ? tr('Preparing structured improvement recommendations', 'Menyusun rekomendasi perbaikan terstruktur')
+        : modeResult.mode === 'audit_project'
+          ? tr('Auditing project (Workflow Core + AI)', 'Mengaudit proyek (Workflow Core + AI)')
+          : modeResult.mode === 'monitor_project'
+            ? tr('Monitoring execution metrics & risks', 'Memantau metrik eksekusi & risiko')
+            : modeResult.mode === 'understand_project'
+              ? tr('Analyzing complete project context', 'Menganalisis konteks proyek lengkap')
+              : useActiveProjectInFlowC
+                ? tr('Analyzing project context', 'Menganalisis konteks proyek')
+                : tr('Analyzing consultation & Knowledge Library', 'Menganalisis konsultasi & Knowledge Library');
+
+  const flowCAttribution = buildFlowCKnowledgeAttribution({
+    professionalCount: kbRes.citations.length,
+    assembledContext: assembledKb.context,
+    useActiveProject: useActiveProjectInFlowC,
+    ragCached: kbRes.cached,
+    ragElapsedMs: kbRes.elapsedMs,
+  });
+  const kbGuidance = flowCAttribution.promptGuidance;
+
   tasks.push(
-    { id: 'kb', label: tr('Retrieving Knowledge Library references', 'Mengambil referensi Knowledge Library'), status: 'done', detail: kbDetail },
+    {
+      id: 'kb',
+      label: tr('Retrieving Knowledge references', 'Mengambil referensi Knowledge'),
+      status: 'done',
+      detail: tr(flowCAttribution.uiDetailEn, flowCAttribution.uiDetailId),
+    },
     {
       id: 'analyze',
-      label: useActiveProjectInFlowC
-        ? tr('Analyzing project context', 'Menganalisis konteks proyek')
-        : tr('Analyzing consultation & Knowledge Library', 'Menganalisis konsultasi & Knowledge Library'),
+      label: flowCTaskLabel,
       status: 'running',
-      detail: `${route.mode.toUpperCase()} · ${route.model}`,
+      detail: `${route.mode.toUpperCase()} · ${route.model} · ${modeResult.mode}`,
     },
   );
   pushTasks();
 
-  const kbGuidance = kbRes.citations.length
-    ? useActiveProjectInFlowC
-      ? `Retrieved Knowledge Library sections (${kbRes.citations.length}) are provided below — adapt them to the project context and cite ONLY those retrieved sections.`
-      : `Retrieved Knowledge Library sections (${kbRes.citations.length}) are provided below — apply them strictly to the user's question/industry context and cite ONLY those retrieved sections.`
-    : 'No Knowledge Library sections were retrieved for this query — DO NOT claim you used the Knowledge Library.';
-
   const flowCContextRules = useActiveProjectInFlowC
     ? `- Dates mentioned by the user in an evaluation/gap query refer to the existing project timeline; DO NOT ask what those dates are for.
-- Evaluate the exact period/timeline gap using the active project data and propose concrete, actionable activities labeled as [Proposed] recommendations.`
+- Evaluate the exact period/timeline gap using the active project data and propose concrete, actionable activities labeled as [Proposed] recommendations.
+- Operating mode: ${modeResult.mode} (strictly READ-ONLY — do NOT claim you modified, saved, or updated any project data).`
     : `- Treat this as a standalone consultation${crossIndustryConsult && instrCls.industry ? ` for the "${instrCls.industry}" industry/domain` : ''}.
 - Answer strictly using the user's stated industry, business model, and the retrieved Knowledge Library sections. Do NOT inject, assume, or force facts from any unrelated project.`;
 
   const flowCUserContent = useActiveProjectInFlowC
-    ? `${activeProject ? `Active Project:\n${summarizeActiveProject(activeProject)}\n\n` : ''}${refBlock}${kbBlock}\n\nUser Question:\n${params.instruction}`
+    ? `${activeProject ? `Active Project:\n${summarizeActiveProject(activeProject, { storyboards: params.storyboards, lang: outLang })}\n\n` : ''}${phase2Addon.deterministicBlock ? `${phase2Addon.deterministicBlock}\n\n` : ''}${refBlock}${kbBlock}\n\nUser Question:\n${params.instruction}`
     : `${kbBlock ? `${kbBlock.trimStart()}\n\n` : ''}User Question:\n${params.instruction}`;
+
+  const flowCSystemPrompt = `You are Workflow Agent, acting from a Head Creative / Art Director execution perspective specializing in creative concepts, campaign strategy, creative briefs, visual direction, content, production planning, budgets, and timelines. ${langRule} ${noFabRule}
+ANALYTICAL MODE RULES:
+- The user is asking for analysis, evaluation, explanation, or proposed recommendations — NOT changing project facts directly.
+- If approved ARAHKAN strategic context is referenced, treat approved strategic objectives, priorities, and KPI targets as locked anchors (you may translate them into operational/creative KPIs without independently altering approved strategic targets).
+- If the user requests comprehensive company-wide business diagnosis or formal management-level strategic decision-making without an active project, still answer helpfully while concisely noting that formal strategic assessment and decision governance belong in ARAHKAN.
+${flowCContextRules}${phase2Addon.instructionAddon ? `\n${phase2Addon.instructionAddon}` : ''}
+- ${kbGuidance}${guidelinesBlock}`;
+
+  const flowCMessages: ChatMessage[] = [
+    { role: 'system', content: flowCSystemPrompt },
+    ...(useActiveProjectInFlowC ? compactHistory(params.history, params.instruction, 4, 650) : []),
+    { role: 'user', content: flowCUserContent },
+  ];
 
   const reqId = uid();
   currentReqId = reqId;
-  const chatRes = await GeminiReasoningService.reason({
+  let flowCLlmCalls = 1;
+  let chatRes = await GeminiReasoningService.reason({
     requestId: reqId,
     aiSettings: routedSettings,
     modelOverride: route.model,
     stream: true,
-    numPredict: route.numPredict,
+    numPredict: isPhase3ProposalMode ? Math.max(4096, route.numPredict) : Math.max(3072, route.numPredict),
     temperature: route.temperature,
     onChunk: (partial) => {
       setTask('analyze', 'running', `${route.mode.toUpperCase()} · ${partial.length} ${tr('chars', 'karakter')}`);
     },
-    messages: [
-      {
-        role: 'system',
-        content: `You are Workflow AI Agent, an expert Project Planning, Branding, Content, Visual Marketing & Campaign Strategy assistant. ${langRule} ${noFabRule}
-ANALYTICAL MODE RULES:
-- The user is asking for analysis, evaluation, explanation, or proposed recommendations — NOT changing project facts directly.
-${flowCContextRules}
-- ${kbGuidance}${guidelinesBlock}`,
-      },
-      ...(useActiveProjectInFlowC ? compactHistory(params.history, params.instruction, 4, 650) : []),
-      {
-        role: 'user',
-        content: flowCUserContent,
-      },
-    ],
+    messages: flowCMessages,
   });
+
+  // Guard against truncated heading-only output (e.g. MAX_TOKENS right after emitting "# Title")
+  const nonEmptyLines = (chatRes.text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const looksTruncatedStub =
+    chatRes.ok &&
+    !cancelled &&
+    ((chatRes.text || '').trim().length < 180 && nonEmptyLines.length <= 2 && /^#{1,3}\s+/.test(nonEmptyLines[0] || ''));
+
+  if (looksTruncatedStub) {
+    flowCLlmCalls += 1;
+    const retryReqId = uid();
+    currentReqId = retryReqId;
+    setTask('analyze', 'running', tr('Completing full response…', 'Melengkapi respons penuh…'));
+    const retryRes = await GeminiReasoningService.reason({
+      requestId: retryReqId,
+      aiSettings: routedSettings,
+      modelOverride: route.model,
+      stream: true,
+      numPredict: 8192,
+      temperature: route.temperature,
+      onChunk: (partial) => {
+        setTask('analyze', 'running', `${route.mode.toUpperCase()} · ${partial.length} ${tr('chars', 'karakter')}`);
+      },
+      messages: [
+        ...flowCMessages,
+        {
+          role: 'user',
+          content:
+            outLang === 'en'
+              ? 'Provide the complete, structured response in full (do not stop after the title).'
+              : 'Berikan respons lengkap dan terstruktur secara penuh (jangan berhenti setelah judul).',
+        },
+      ],
+    });
+    if (retryRes.ok && (retryRes.text || '').trim().length > (chatRes.text || '').trim().length) {
+      chatRes = retryRes;
+    }
+  }
+
   currentReqId = null;
   setTask('analyze', chatRes.ok ? 'done' : 'failed');
 
@@ -2660,7 +2936,7 @@ ${flowCContextRules}
     ttftMs: chatRes.metrics?.ttftMs || 0,
     promptMs: chatRes.metrics?.promptMs || 0,
     genMs: chatRes.metrics?.genMs || 0,
-    llmCalls: 1,
+    llmCalls: flowCLlmCalls,
     ragMs: kbRes.elapsedMs,
     ragCached: kbRes.cached,
     toolMs: 0,
@@ -2669,13 +2945,33 @@ ${flowCContextRules}
   };
   if (chatRes.ok) recordPerfEntry(`Strategy/Chat (${route.mode})`, chatPerf);
 
+  let flowCContent = chatRes.ok ? chatRes.text || '' : aiErrorMessage(chatRes.code, outLang, chatRes.detail);
+  let stagedProposal = undefined;
+  if (chatRes.ok && activeProject && isPhase3ProposalMode) {
+    const parsedProp = parsePhase3ProposalResponse(
+      flowCContent,
+      activeProject,
+      modeResult.mode as 'recommend_improvements' | 'optimize_project',
+      outLang,
+    );
+    flowCContent = parsedProp.narrative;
+    stagedProposal = parsedProp.proposal;
+  }
+
   const consultFooter =
     chatRes.ok && activeProject
-      ? tr(
-          `\n\n---\n*Note: This is a consultation-only response — no changes were saved to the "${activeProject.name}" project draft.*`,
-          `\n\n---\n*Catatan: Respons ini bersifat konsultasi saja (consultation-only) — tidak ada perubahan yang disimpan ke draft proyek "${activeProject.name}".*`,
-        )
+      ? stagedProposal
+        ? tr(
+            `\n\n---\n*Staged Proposal Only: No changes have been saved to "${activeProject.name}" yet. Review the before-and-after proposal below and click **Apply Changes** to approve.*`,
+            `\n\n---\n*Proposal Bertahap (Staged): Belum ada perubahan yang disimpan ke "${activeProject.name}". Tinjau perbandingan sebelum-dan-sesudah di bawah lalu klik **Terapkan Perubahan** untuk menyetujui.*`,
+          )
+        : tr(
+            `\n\n---\n*Note: This is a consultation-only response — no changes were saved to the "${activeProject.name}" project draft.*`,
+            `\n\n---\n*Catatan: Respons ini bersifat konsultasi saja (consultation-only) — tidak ada perubahan yang disimpan ke draft proyek "${activeProject.name}".*`,
+          )
       : '';
+
+  const shownFlowCRefs = useActiveProjectInFlowC ? refs : refs.filter((r) => !r.isCrossCompany);
 
   return {
     ok: chatRes.ok,
@@ -2684,9 +2980,10 @@ ${flowCContextRules}
       id: uid(),
       role: 'assistant',
       ts: new Date().toISOString(),
-      content: chatRes.ok ? `${chatRes.text || ''}${consultFooter}` : aiErrorMessage(chatRes.code, outLang, chatRes.detail),
+      content: chatRes.ok ? `${flowCContent}${consultFooter}` : flowCContent,
+      proposedChangeSet: stagedProposal,
       tasks: tasks.map((t) => ({ ...t })),
-      references: refs.map((r) => ({ projectId: r.projectId, projectName: r.projectName, reason: r.reason })),
+      references: shownFlowCRefs.map((r) => ({ projectId: r.projectId, projectName: r.projectName, reason: r.reason })),
       knowledgeRefs: kbRes.citations.length ? kbRes.citations : undefined,
       perf: chatPerf,
     },

@@ -67,6 +67,7 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
       <PageHeader
         title={p.name}
         desc={`${p.department} · ${p.owner}`}
+        companyIdOverride={p.companyId}
         actions={
           <div className="row gap wrap">
             {ws.companies.length > 0 && (
@@ -99,7 +100,7 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
           </div>
         }
       />
-      <nav className="tabs">
+      <nav className="tabs" style={{ flexWrap: 'wrap', borderRadius: 16 }}>
         {steps.map((s) => (
           <NavLink key={s.key} to={`/${phase}/${p.id}/${s.key}`} className={cx(s.key === cur.key && 'active')}>
             {s.label}

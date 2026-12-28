@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useT, useWorkspace } from '../store';
+import { SpriteCharacter } from '../ai/characters/SpriteCharacter';
 import { Badge, Card, Empty } from '../ui';
 import { activityProgress, budgetOf, healthOf, isApproved } from '../calc';
 import {
@@ -14,6 +15,7 @@ import {
   statusTone,
 } from '../format';
 import { projectHome } from '../Shell';
+import { CompanyLogo } from '../components/CompanyLogo';
 import { Project } from '../types';
 import { IconArrow, IconFolder, IconPlus } from '../icons';
 
@@ -356,9 +358,20 @@ export function Dashboard() {
         CREATIVE WORKFLOW{ws.activeCompany ? ` / ${ws.activeCompany.name.toUpperCase()}` : ''} / OVERVIEW
       </div>
       <div className="page-header">
-        <div>
-          <h1>Overview</h1>
-          <p>{nowStr}</p>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {ws.activeCompany && (
+            <CompanyLogo
+              companyId={ws.activeCompany.id}
+              companyName={ws.activeCompany.name}
+              logoUpdatedAt={ws.activeCompany.logo?.updatedAt}
+              size="md"
+              variant="square"
+            />
+          )}
+          <div>
+            <h1>Overview</h1>
+            <p>{nowStr}</p>
+          </div>
         </div>
         <div className="row gap wrap">
           <div className="tabs" style={{ margin: 0 }}>
@@ -430,7 +443,7 @@ export function Dashboard() {
                       pickChartMode('bike');
                     }}
                   >
-                    {tr('Bike', 'Sepeda')}
+                    Poring
                   </a>
                   <a
                     href="#/"
@@ -532,7 +545,16 @@ export function Dashboard() {
                                     className={`jvehicle ${toneCls} ${pos > 0 && !done ? 'moving' : ''}`}
                                     style={{ left: `calc(${pos}% - ${pos * 0.34}px)` }}
                                   >
-                                    <BikeSvg />
+                                    <SpriteCharacter
+                                      characterId="poring"
+                                      action={done ? 'idle' : 'working'}
+                                      flipX
+                                      scale={1}
+                                      maxWidth={34}
+                                      maxHeight={32}
+                                      testId="overview-poring-runner"
+                                      fallback={<BikeSvg />}
+                                    />
                                   </div>
                                 </div>
                                 <div className={`jloading ${toneCls}`}>

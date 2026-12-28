@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Assessment as AssessmentT, Decision, PlanActivity, Project, Proposal, Snapshot } from '../types';
 import { uid, useDocT, usePatch, useStore, useT, useWorkspace } from '../store';
-import { Alerts, Badge, Card, Empty, Field, Gantt, KpiEditor, NumberInput, Select, Stat, TextArea, TextInput, useToast } from '../ui';
+import { Alerts, Badge, Card, Empty, Field, Gantt, KpiEditor, NumberInput, ProgressBar, Select, Stat, TextArea, TextInput, useToast } from '../ui';
 import { DocView, proposalDoc } from '../Docs';
 import { freezeBrandingForArchive } from '../documentBranding';
 import { WorkAttachmentEditor } from '../WorkAttachment';
@@ -12,6 +12,8 @@ import { recalculateProposalSchedule, scheduleProject, validateSchedule } from '
 import { summarizeBudget, typeOf } from '../ai/agent/budget';
 import { getMetadataAuthorityLabel } from '../ai/agent/facts';
 import { runPreflight } from '../ai/agent/preflight';
+import { buildVerifyResolveState } from '../ai/verifyResolve/verifyResolveEngine';
+import { VerifyResolveModal } from '../ai/verifyResolve/VerifyResolveModal';
 import { CostType } from '../types';
 
 const snapshotOf = (p: Project): Snapshot =>
@@ -409,6 +411,80 @@ export function ProposalBuilder({ p, ro }: { p: Project; ro: boolean }) {
               <Field label={tr('Why this approach?', 'Mengapa pendekatan ini?')} required>
                 <TextArea rows={4} value={pr.rationale} onChange={(v) => P({ rationale: v })} aiContext="strategic_approach" />
               </Field>
+              {pr.creativeStrategy && (
+                <div className="subcard" style={{ marginTop: 6 }} data-testid="structured-creative-strategy-card">
+                  <div className="row between wrap gap" style={{ marginBottom: 8 }}>
+                    <b style={{ fontSize: 13 }}>
+                      {tr('Structured Creative Strategy Breakdown', 'Rincian Strategi Kreatif Terstruktur')}
+                    </b>
+                    <small className="muted">
+                      {tr('Coexists with Strategic Approach · Managed via Workflow Agent Change Proposals', 'Berdampingan dengan Pendekatan Strategis · Dikelola melalui Change Proposal Workflow Agent')}
+                    </small>
+                  </div>
+                  <div className="stack" style={{ gap: 8, fontSize: 12.5 }}>
+                    {pr.creativeStrategy.creativeConcept && (pr.creativeStrategy.creativeConcept.bigIdea || pr.creativeStrategy.creativeConcept.coreMessage) && (
+                      <div>
+                        <b>{tr('Creative Concept', 'Konsep Kreatif')}:</b>{' '}
+                        {pr.creativeStrategy.creativeConcept.bigIdea && <span>{pr.creativeStrategy.creativeConcept.bigIdea}</span>}
+                        {pr.creativeStrategy.creativeConcept.coreMessage && (
+                          <div className="muted">{tr('Core Message', 'Pesan Utama')}: {pr.creativeStrategy.creativeConcept.coreMessage}</div>
+                        )}
+                      </div>
+                    )}
+                    {pr.creativeStrategy.creativeDirection && (pr.creativeStrategy.creativeDirection.visualTreatment || pr.creativeStrategy.creativeDirection.toneOfVoice) && (
+                      <div>
+                        <b>{tr('Creative Direction', 'Arahan Kreatif')}:</b>{' '}
+                        {[pr.creativeStrategy.creativeDirection.visualTreatment, pr.creativeStrategy.creativeDirection.toneOfVoice].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    {pr.creativeStrategy.contentStrategy && (pr.creativeStrategy.contentStrategy.channelRoles || pr.creativeStrategy.contentStrategy.publishingCadence) && (
+                      <div>
+                        <b>{tr('Content Strategy', 'Strategi Konten')}:</b>{' '}
+                        {[pr.creativeStrategy.contentStrategy.channelRoles, pr.creativeStrategy.contentStrategy.publishingCadence, pr.creativeStrategy.contentStrategy.ctaAndConversion].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    {(pr.creativeStrategy.contentPillars || []).length > 0 && (
+                      <div>
+                        <b>{tr('Content Pillars', 'Pilar Konten')} ({pr.creativeStrategy.contentPillars!.length}):</b>
+                        <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                          {pr.creativeStrategy.contentPillars!.map((pl) => {
+                            const linkedNames = (pl.linkedDeliverableIds || [])
+                              .map((id) => (pr.deliverables || []).find((d) => d.id === id)?.name || id)
+                              .join(', ');
+                            return (
+                              <li key={pl.id} style={{ marginBottom: 4 }}>
+                                <b>{pl.name}</b> ({pl.status || 'proposed'}) — {pl.purpose} · <i>{pl.keyMessage}</i>
+                                {linkedNames && <span className="muted"> · Deliverables: {linkedNames}</span>}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                    {pr.creativeStrategy.productionRequirements && (
+                      <div>
+                        <b>{tr('Production Requirements', 'Kebutuhan Produksi')}:</b>{' '}
+                        {[
+                          pr.creativeStrategy.productionRequirements.equipment?.length
+                            ? `Equipment: ${pr.creativeStrategy.productionRequirements.equipment.join(', ')}`
+                            : '',
+                          pr.creativeStrategy.productionRequirements.talents?.length
+                            ? `Talents: ${pr.creativeStrategy.productionRequirements.talents.join(', ')}`
+                            : '',
+                          pr.creativeStrategy.productionRequirements.locations?.length
+                            ? `Locations: ${pr.creativeStrategy.productionRequirements.locations.join(', ')}`
+                            : '',
+                          pr.creativeStrategy.productionRequirements.shootDays != null
+                            ? `Shoot Days: ${pr.creativeStrategy.productionRequirements.shootDays}`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || '—'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
           {step === 2 && (
@@ -966,6 +1042,7 @@ export function ProposalPreview({ p }: { p: Project }) {
   const editable = p.status === 'drafting' || p.status === 'revision' || !!p.revisingProposal;
   const canStartRevision = !p.revisingProposal && (p.status === 'in_review' || p.status === 'executing');
   const [sel, setSel] = useState<string>(editable || !latest ? 'draft' : latest.id);
+  const [vrOpen, setVrOpen] = useState(false);
   const v = p.versions.find((x) => x.id === sel);
 
   if (!p.proposal.completed && !latest)
@@ -1212,52 +1289,122 @@ export function ProposalPreview({ p }: { p: Project }) {
           </p>
         )}
       </Card>
-      {editable && (
-        <Card
-          title={tr('Pre-submission Validation', 'Validasi Pra-pengajuan')}
-          actions={
-            <Badge tone={preflight.ready ? 'teal' : 'terra'}>
-              {preflight.ready ? tr('Ready for Review', 'Siap untuk Review') : tr('Blocked — Critical Conflicts', 'Belum Siap — Ada Konflik Kritis')}
-            </Badge>
-          }
-        >
-          <div className="grid g2" style={{ gap: 8 }}>
-            {preflight.checks.map((ck) => (
-              <div className="subcard" key={ck.id} style={{ padding: '8px 10px' }}>
-                <div className="row between gap">
-                  <b style={{ fontSize: 12.5 }}>{ck.label}</b>
-                  <Badge tone={ck.status === 'pass' ? 'teal' : ck.status === 'warn' ? 'mustard' : 'terra'}>
-                    {ck.status.toUpperCase()}
-                  </Badge>
-                </div>
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-                  {ck.detail}
-                </div>
+      {editable && (() => {
+        const vrState = buildVerifyResolveState(p, lang);
+        return (
+          <Card
+            title={tr('Pre-submission Validation', 'Validasi Pra-pengajuan')}
+            actions={
+              <div className="row gap" style={{ gap: 8, alignItems: 'center' }}>
+                {vrState.totalActionable > 0 && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    data-testid="btn-verify-resolve"
+                    onClick={() => setVrOpen(true)}
+                  >
+                    ✦ {tr('Verify & Resolve', 'Verify & Resolve')} ({vrState.totalActionable})
+                  </button>
+                )}
+                <Badge tone={preflight.ready ? 'teal' : 'terra'}>
+                  {preflight.ready ? tr('Ready for Review', 'Siap untuk Review') : tr('Blocked — Critical Conflicts', 'Belum Siap — Ada Konflik Kritis')}
+                </Badge>
               </div>
-            ))}
-          </div>
-          {preflight.proposedItems && preflight.proposedItems.length > 0 && (
-            <div style={{ marginTop: 10 }}>
-              <Alerts
-                tone="mustard"
-                errors={preflight.proposedItems.map((item) => `${tr('Proposed / Estimated (requires review)', 'Proposed / Estimasi (perlu review, bukan Confirmed)')}: ${item}`)}
-              />
+            }
+          >
+            {/* Unified Verify & Resolve 5-Category Summary Bar */}
+            {vrState.totalActionable > 0 ? (
+              <div
+                data-testid="vr-summary-bar"
+                className="subcard"
+                style={{
+                  marginBottom: 12,
+                  padding: '10px 12px',
+                  background: '#fafaf8',
+                  border: '1px solid #e2e8f0',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div className="row between wrap gap" style={{ alignItems: 'center' }}>
+                  <div style={{ fontSize: 12.5 }}>
+                    <b>{vrState.totalActionable}</b>{' '}
+                    {tr('actionable item(s) pending verification', 'item validasi menunggu tindakan')} ·{' '}
+                    <span className="muted">
+                      {tr('Progress', 'Progres')}: <b>{vrState.progressPercent}%</b> ({vrState.resolvedAuditCount} {tr('handled', 'ditangani')})
+                    </span>
+                  </div>
+                  <div className="row wrap gap" style={{ gap: 6 }}>
+                    {vrState.groups
+                      .filter((g) => g.count > 0)
+                      .map((g) => (
+                        <Badge key={g.category} tone={g.mandatoryCount > 0 ? 'terra' : 'mustard'}>
+                          {g.label[lang]}: {g.count}
+                        </Badge>
+                      ))}
+                  </div>
+                </div>
+                <ProgressBar value={vrState.progressPercent} tone={vrState.canComplete ? 'teal' : 'mustard'} />
+              </div>
+            ) : (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: '8px 12px',
+                  borderRadius: 10,
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  color: '#166534',
+                  fontSize: 12.5,
+                }}
+              >
+                ✓ {tr('All validation items verified & resolved.', 'Seluruh item validasi telah diverifikasi dan diselesaikan.')}
+              </div>
+            )}
+
+            <div className="grid g2" style={{ gap: 8 }}>
+              {preflight.checks.map((ck) => (
+                <div className="subcard" key={ck.id} style={{ padding: '8px 10px' }}>
+                  <div className="row between gap">
+                    <b style={{ fontSize: 12.5 }}>{ck.label}</b>
+                    <Badge tone={ck.status === 'pass' ? 'teal' : ck.status === 'warn' ? 'mustard' : 'terra'}>
+                      {ck.status.toUpperCase()}
+                    </Badge>
+                  </div>
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                    {ck.detail}
+                  </div>
+                </div>
+              ))}
             </div>
-          )}
-          {preflight.clarifications.length > 0 && (
-            <div style={{ marginTop: 10 }}>
-              <Alerts
-                tone="terra"
-                errors={preflight.clarifications.map((q) => `${tr('Clarification needed', 'Perlu klarifikasi')}: ${q}`)}
-              />
-            </div>
-          )}
-        </Card>
-      )}
+            {preflight.proposedItems && preflight.proposedItems.length > 0 && (
+              <div style={{ marginTop: 10 }}>
+                <Alerts
+                  tone="mustard"
+                  errors={preflight.proposedItems.map((item) => `${tr('Proposed / Estimated (requires review)', 'Proposed / Estimasi (perlu review, bukan Confirmed)')}: ${item}`)}
+                />
+              </div>
+            )}
+            {preflight.clarifications.length > 0 && (
+              <div style={{ marginTop: 10 }}>
+                <Alerts
+                  tone="terra"
+                  errors={preflight.clarifications.map((q) => `${tr('Clarification needed', 'Perlu klarifikasi')}: ${q}`)}
+                />
+              </div>
+            )}
+            {vrOpen && vrState.totalActionable > 0 && (
+              <VerifyResolveModal project={p} onClose={() => setVrOpen(false)} />
+            )}
+          </Card>
+        );
+      })()}
       </div>
       <DocView
         presentation
         doc={doc}
+        project={!v ? p : undefined}
         brandingOverride={snap.proposal.branding}
         onBrandingChange={
           !v

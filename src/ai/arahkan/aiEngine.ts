@@ -67,6 +67,8 @@ const defaultLlmCaller: ArahkanLlmCaller = async (p) => {
   };
 };
 
+import type { ArahkanAiPhase } from './ArahkanCompanion';
+
 export interface ArahkanAiContextParams {
   session: ArahkanSession;
   aiSettings: AiSettings;
@@ -75,6 +77,7 @@ export interface ArahkanAiContextParams {
   professionalChunks: KnowledgeChunk[];
   companyKnowledge?: CompanyKnowledgeState;
   llmCall?: ArahkanLlmCaller;
+  onPhaseChange?: (phase: ArahkanAiPhase, detail?: string) => void;
 }
 
 /** Safe JSON sanitizer & parser handling common Gemini formatting glitches (fences, control chars, trailing commas) */
@@ -307,7 +310,9 @@ export async function runArahkanDiscoveryTurn(
       : [...params.session.messages],
   };
 
+  params.onPhaseChange?.('understanding');
   const query = `${working.title} ${working.problemDescription} ${trimmedMsg}`;
+  params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks({ ...params, session: working }, query);
 
   const messages: ChatMessage[] = [
@@ -318,6 +323,7 @@ export async function runArahkanDiscoveryTurn(
     },
   ];
 
+  params.onPhaseChange?.('analyzing');
   const parsedRes = await callAndParseWithRepair<DiscoveryOut>({
     caller,
     requestPrefix: 'arahkan-disc',
@@ -337,8 +343,10 @@ export async function runArahkanDiscoveryTurn(
   });
 
   if (!parsedRes.ok) {
+    params.onPhaseChange?.('error', parsedRes.error);
     return { ok: false, session: params.session, error: parsedRes.error };
   }
+  params.onPhaseChange?.('validating');
   const parsed = parsedRes.data;
 
   const ts2 = new Date().toISOString();
@@ -425,7 +433,9 @@ export async function runArahkanAnalysis(
 ): Promise<{ ok: boolean; session: ArahkanSession; error?: string }> {
   const caller = params.llmCall ?? defaultLlmCaller;
   const s = params.session;
+  params.onPhaseChange?.('understanding');
   const query = `${s.title} ${s.problemCategory} ${s.problemDescription} situation analysis framework audience`;
+  params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks(params, query);
 
   const messages: ChatMessage[] = [
@@ -441,6 +451,7 @@ export async function runArahkanAnalysis(
     readinessPrerequisites?: string[];
   }
 
+  params.onPhaseChange?.('analyzing');
   const parsedRes = await callAndParseWithRepair<RawAnalysisOut>({
     caller,
     requestPrefix: 'arahkan-anl',
@@ -451,8 +462,10 @@ export async function runArahkanAnalysis(
   });
 
   if (!parsedRes.ok) {
+    params.onPhaseChange?.('error', parsedRes.error);
     return { ok: false, session: s, error: parsedRes.error };
   }
+  params.onPhaseChange?.('validating');
   const raw = parsedRes.data;
 
   const now = new Date().toISOString();
@@ -582,7 +595,9 @@ export async function runArahkanStrategy(
 ): Promise<{ ok: boolean; session: ArahkanSession; error?: string }> {
   const caller = params.llmCall ?? defaultLlmCaller;
   const s = params.session;
+  params.onPhaseChange?.('understanding');
   const query = `${s.title} ${s.problemCategory} ${s.analysis?.recommendedInterventionType || ''} strategy alternatives KPI action plan`;
+  params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks(params, query);
 
   const messages: ChatMessage[] = [
@@ -590,6 +605,7 @@ export async function runArahkanStrategy(
     { role: 'user', content: `${buildSessionContextSummary(s)}\n\n${combinedBlock}` },
   ];
 
+  params.onPhaseChange?.('reasoning');
   const parsedRes = await callAndParseWithRepair<Partial<StrategyDevelopmentResult>>({
     caller,
     requestPrefix: 'arahkan-str',
@@ -600,8 +616,10 @@ export async function runArahkanStrategy(
   });
 
   if (!parsedRes.ok) {
+    params.onPhaseChange?.('error', parsedRes.error);
     return { ok: false, session: s, error: parsedRes.error };
   }
+  params.onPhaseChange?.('validating');
   const raw = parsedRes.data;
 
   const now = new Date().toISOString();

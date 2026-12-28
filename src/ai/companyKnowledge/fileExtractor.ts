@@ -9,7 +9,7 @@
  */
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
-import type { CompanyDocumentFormat, ExtractedDocumentSection } from './types';
+import type { CompanyDocumentFormat, DocumentUnreadableLocation, ExtractedDocumentSection } from './types';
 
 export const SUPPORTED_UPLOAD_FORMATS: CompanyDocumentFormat[] = ['pdf', 'docx', 'xlsx', 'txt', 'md', 'csv'];
 export const MAX_DOCUMENT_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -26,6 +26,8 @@ export interface DocumentExtractionResult {
   format: CompanyDocumentFormat;
   rawText: string;
   sections: ExtractedDocumentSection[];
+  /** Phase D3.1: Pages, sheets, or sections that contained no readable text or failed extraction */
+  unreadableLocations: DocumentUnreadableLocation[];
   contentHash: string;
   charCount: number;
   warnings: string[];
@@ -253,16 +255,31 @@ async function extractDocx(bytes: Uint8Array): Promise<{ rawText: string; sectio
 }
 
 /** Extracts sheet-by-sheet tabular data from XLSX/XLS workbooks. */
-function extractXlsx(bytes: Uint8Array): { rawText: string; sections: ExtractedDocumentSection[]; warnings: string[] } {
+function extractXlsx(bytes: Uint8Array): {
+  rawText: string;
+  sections: ExtractedDocumentSection[];
+  unreadableLocations: DocumentUnreadableLocation[];
+  warnings: string[];
+} {
   const warnings: string[] = [];
+  const unreadableLocations: DocumentUnreadableLocation[] = [];
   const wb = XLSX.read(bytes, { type: 'array', cellDates: true });
   const sections: ExtractedDocumentSection[] = [];
   for (const sheetName of wb.SheetNames) {
     const ws = wb.Sheets[sheetName];
-    if (!ws) continue;
+    if (!ws) {
+      unreadableLocations.push({ location: `Sheet: ${sheetName}`, reason: 'Worksheet could not be read.' });
+      continue;
+    }
     const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: false, defval: '' });
     const nonEmpty = rows.filter((r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim().length > 0));
-    if (nonEmpty.length === 0) continue;
+    if (nonEmpty.length === 0) {
+      unreadableLocations.push({
+        location: `Sheet: ${sheetName}`,
+        reason: 'Worksheet contains no non-empty cells.',
+      });
+      continue;
+    }
     const lines = nonEmpty.map((r) =>
       `| ${r.map((cell) => String(cell ?? '').replace(/\|/g, '\\|').trim()).join(' | ')} |`,
     );
@@ -276,12 +293,18 @@ function extractXlsx(bytes: Uint8Array): { rawText: string; sections: ExtractedD
     warnings.push('No non-empty worksheets found in workbook.');
   }
   const rawText = sections.map((s) => `## Sheet: ${s.heading}\n${s.text}`).join('\n\n');
-  return { rawText, sections, warnings };
+  return { rawText, sections, unreadableLocations, warnings };
 }
 
 /** Extracts page-by-page text from PDF buffers using pdfjs-dist locally. */
-async function extractPdf(bytes: Uint8Array): Promise<{ rawText: string; sections: ExtractedDocumentSection[]; warnings: string[] }> {
+async function extractPdf(bytes: Uint8Array): Promise<{
+  rawText: string;
+  sections: ExtractedDocumentSection[];
+  unreadableLocations: DocumentUnreadableLocation[];
+  warnings: string[];
+}> {
   const warnings: string[] = [];
+  const unreadableLocations: DocumentUnreadableLocation[] = [];
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const loadingTask = pdfjs.getDocument({
     data: bytes,
@@ -293,36 +316,52 @@ async function extractPdf(bytes: Uint8Array): Promise<{ rawText: string; section
   const sections: ExtractedDocumentSection[] = [];
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-    const page = await pdf.getPage(pageNum);
-    const content = await page.getTextContent();
-    const lines: string[] = [];
-    let currentLine = '';
-    for (const item of content.items as Array<{ str?: string; hasEOL?: boolean }>) {
-      if (typeof item.str === 'string') {
-        currentLine += item.str;
-        if (item.hasEOL) {
-          if (currentLine.trim()) lines.push(currentLine.trim());
-          currentLine = '';
-        } else {
-          currentLine += ' ';
+    try {
+      const page = await pdf.getPage(pageNum);
+      const content = await page.getTextContent();
+      const lines: string[] = [];
+      let currentLine = '';
+      for (const item of content.items as Array<{ str?: string; hasEOL?: boolean }>) {
+        if (typeof item.str === 'string') {
+          currentLine += item.str;
+          if (item.hasEOL) {
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            currentLine = '';
+          } else {
+            currentLine += ' ';
+          }
         }
       }
-    }
-    if (currentLine.trim()) lines.push(currentLine.trim());
-    const pageText = lines.join('\n').replace(/[ \t]+/g, ' ').trim();
-    if (pageText) {
-      sections.push({
+      if (currentLine.trim()) lines.push(currentLine.trim());
+      const pageText = lines.join('\n').replace(/[ \t]+/g, ' ').trim();
+      if (pageText) {
+        sections.push({
+          location: `Page ${pageNum}`,
+          heading: `Page ${pageNum}`,
+          text: pageText,
+        });
+      } else {
+        unreadableLocations.push({
+          location: `Page ${pageNum}`,
+          reason: 'No extractable text layer on this page (blank or scanned image-only page).',
+        });
+      }
+    } catch (pageErr) {
+      unreadableLocations.push({
         location: `Page ${pageNum}`,
-        heading: `Page ${pageNum}`,
-        text: pageText,
+        reason: pageErr instanceof Error ? pageErr.message : 'Page text extraction failed.',
       });
     }
   }
   if (sections.length === 0) {
     warnings.push('PDF appears to contain no extractable text layer (may be scanned image-only PDF).');
+  } else if (unreadableLocations.length > 0) {
+    warnings.push(
+      `${unreadableLocations.length} PDF page(s) had no extractable text layer (${unreadableLocations.map((u) => u.location).join(', ')}).`,
+    );
   }
   const rawText = sections.map((s) => `## ${s.location}\n${s.text}`).join('\n\n');
-  return { rawText, sections, warnings };
+  return { rawText, sections, unreadableLocations, warnings };
 }
 
 /** Extracts structured sections from TXT / MD / CSV buffers. */
@@ -398,6 +437,7 @@ export async function extractDocumentContent(input: {
       format: 'txt',
       rawText: '',
       sections: [],
+      unreadableLocations: [],
       contentHash: '',
       charCount: 0,
       warnings: validation.warnings,
@@ -407,7 +447,12 @@ export async function extractDocumentContent(input: {
 
   const format = validation.format;
   try {
-    let extracted: { rawText: string; sections: ExtractedDocumentSection[]; warnings: string[] };
+    let extracted: {
+      rawText: string;
+      sections: ExtractedDocumentSection[];
+      unreadableLocations?: DocumentUnreadableLocation[];
+      warnings: string[];
+    };
     if (format === 'docx') {
       extracted = await extractDocx(input.bytes);
     } else if (format === 'xlsx') {
@@ -419,12 +464,17 @@ export async function extractDocumentContent(input: {
     }
 
     const warnings = [...validation.warnings, ...extracted.warnings];
+    const unreadableLocations = extracted.unreadableLocations || [];
     if (!extracted.rawText.trim()) {
+      const emptyUnreadable = unreadableLocations.length
+        ? unreadableLocations
+        : [{ location: 'Full Document', reason: `No readable text could be extracted from "${input.fileName}".` }];
       return {
         ok: false,
         format,
         rawText: '',
         sections: [],
+        unreadableLocations: emptyUnreadable,
         contentHash: '',
         charCount: 0,
         warnings,
@@ -437,20 +487,23 @@ export async function extractDocumentContent(input: {
       format,
       rawText: extracted.rawText,
       sections: extracted.sections,
+      unreadableLocations,
       contentHash: computeDeterministicHash(extracted.rawText),
       charCount: extracted.rawText.length,
       warnings,
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err || 'Text extraction failed.');
     return {
       ok: false,
       format,
       rawText: '',
       sections: [],
+      unreadableLocations: [{ location: 'Full Document', reason: errMsg }],
       contentHash: '',
       charCount: 0,
       warnings: validation.warnings,
-      error: err instanceof Error ? err.message : String(err || 'Text extraction failed.'),
+      error: errMsg,
     };
   }
 }

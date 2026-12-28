@@ -21,6 +21,12 @@ export type ProfessionalRetrievalResult = Awaited<ReturnType<typeof retrieveKnow
 import { countCompanyRecords, resolveProjectCompanyId } from './storage';
 import { retrieveCompanyKnowledge } from './retrieval';
 import { buildCompanyPortfolioContext } from './portfolioContext';
+import { queryOrganizationalGraph } from './organizationalQuery';
+import {
+  loadApprovedDossierContextForAgent,
+  type AgentActiveDossierContext,
+} from './dossier/dossierAgentReader';
+import type { LifecycleServiceOptions } from './dossier/dossierLifecycleService';
 import type {
   AgentTaskIntent,
   AssembledKnowledgeContext,
@@ -46,10 +52,18 @@ export interface AssembleKnowledgeContextParams {
   topKCompany?: number;
   /** Character budget across merged context (default 9500 chars) */
   charBudget?: number;
+  /** Optional reference ISO date (YYYY-MM-DD) for deterministic temporal filtering */
+  asOfDate?: string;
   /** Whether to include unverified (proposed / needs_review) company hits as clearly labeled non-confirmed context (default true for awareness, strictly separated from verified facts; set false to hard-filter to verified only) */
   includeUnverifiedCompany?: boolean;
   /** Precomputed Professional Knowledge result to avoid redundant RAG calls if already retrieved */
   precomputedProfessionalResult?: ProfessionalRetrievalResult;
+  /** Phase D3.3c.2: Optional expected subjectCompanyKey for strict MAL–GTB dossier isolation */
+  expectedSubjectCompanyKey?: string;
+  /** Phase D3.3c.2: Optional injectable dossier storage/hash options for deterministic testing */
+  dossierStorageOptions?: LifecycleServiceOptions;
+  /** Phase D3.3c.2: Optional explicit dossier char budget override */
+  dossierMaxChars?: number;
 }
 
 export interface AssembledContextOutput {
@@ -97,14 +111,54 @@ export async function assembleKnowledgeContext(
     ? ['verified', 'needs_review', 'proposed']
     : ['verified'];
 
+  // 2-pre. Phase D3.3c.2 (Priority #1): Read-Only Active Approved Company Dossier
+  const dossierMaxChars = params.dossierMaxChars ?? Math.min(3200, Math.floor(charBudget * 0.34));
+  const activeDossierContext: AgentActiveDossierContext | undefined = resolvedCompanyId
+    ? await loadApprovedDossierContextForAgent({
+        companyId: resolvedCompanyId,
+        expectedSubjectCompanyKey: params.expectedSubjectCompanyKey,
+        query: params.query,
+        taskIntent: params.taskIntent,
+        maxChars: dossierMaxChars,
+        storageOptions: params.dossierStorageOptions,
+      })
+    : undefined;
+  const dossierIncluded = Boolean(activeDossierContext?.available && activeDossierContext.formattedBlock);
+  const dossierChars = dossierIncluded && activeDossierContext ? activeDossierContext.charCount : 0;
+  const dossierRecordSet = new Set(dossierIncluded && activeDossierContext ? activeDossierContext.includedRecordIds : []);
+
   // 2a. Compact, deterministic Company Portfolio Context header (strictly company-isolated)
-  const portfolioMaxChars = Math.min(4600, Math.floor(charBudget * 0.48));
+  const portfolioMaxChars = Math.min(
+    dossierIncluded ? 2800 : 4600,
+    Math.floor(Math.max(1200, charBudget - dossierChars) * 0.48),
+  );
   const portfolioContext = resolvedCompanyId
     ? buildCompanyPortfolioContext(params.companyKnowledge, resolvedCompanyId, {
         allowedStatuses,
         maxChars: portfolioMaxChars,
+        asOfDate: params.asOfDate,
       })
     : undefined;
+
+  // 2a-bis. Phase B4: Deterministic Organizational Knowledge Graph Query (complementary to BM25)
+  const orgGraphMaxChars = Math.min(2200, Math.floor(charBudget * 0.25));
+  const rawOrgGraph =
+    resolvedCompanyId && params.companyKnowledge
+      ? queryOrganizationalGraph(params.companyKnowledge, resolvedCompanyId, params.query, {
+          asOfDate: params.asOfDate,
+          allowedStatuses,
+          maxChars: orgGraphMaxChars,
+        })
+      : undefined;
+  const hasOrgGraphEvidence = Boolean(
+    rawOrgGraph &&
+      (rawOrgGraph.evidence.length > 0 || (rawOrgGraph.detectedConflicts && rawOrgGraph.detectedConflicts.length > 0)) &&
+      (rawOrgGraph.resolvedEntities.length > 0 || rawOrgGraph.normalizedQuery.detectedConcepts.length > 0),
+  );
+  const organizationalGraphBlock = hasOrgGraphEvidence && rawOrgGraph ? rawOrgGraph.formattedBlock : undefined;
+  const orgGraphEntitySet = new Set(
+    hasOrgGraphEvidence && rawOrgGraph ? rawOrgGraph.evidence.map((e) => e.entityId) : [],
+  );
 
   // 2b. Detailed Company Knowledge BM25 retrieval (strictly company-isolated)
   const companyRes = resolvedCompanyId
@@ -114,6 +168,7 @@ export async function assembleKnowledgeContext(
         companyKnowledge: params.companyKnowledge,
         allowedStatuses,
         topK: params.topKCompany ?? 6,
+        asOfDate: params.asOfDate,
       })
     : { companyId: undefined, hits: [], conflicts: [], totalScopedChunks: 0, filteredOutCount: 0 };
 
@@ -122,13 +177,17 @@ export async function assembleKnowledgeContext(
     ? companyRes.hits.filter((h) => h.sourceDomain === 'company' && h.companyId === resolvedCompanyId)
     : [];
 
-  // Deduplicate BM25 hits already represented in the Portfolio Context header
+  // Deduplicate BM25 hits already represented in the Approved Dossier, Portfolio Context header, OR Org Graph Evidence
   // (preserve `company_document` section chunks for detailed narrative depth)
   const portfolioEntitySet = new Set(portfolioContext?.includedEntityIds || []);
   let deduplicatedCompanyChunks = 0;
   const isolatedCompanyHits = rawIsolatedCompanyHits.filter((h) => {
     const eid = h.parentEntityId || h.documentId;
-    if (h.entityType !== 'company_document' && eid && portfolioEntitySet.has(eid)) {
+    if (
+      h.entityType !== 'company_document' &&
+      eid &&
+      (dossierRecordSet.has(eid) || portfolioEntitySet.has(eid) || orgGraphEntitySet.has(eid))
+    ) {
       deduplicatedCompanyChunks++;
       return false;
     }
@@ -163,11 +222,14 @@ export async function assembleKnowledgeContext(
   const budgetedProfessional: UnifiedKnowledgeHit[] = [];
   const budgetedCompany: UnifiedKnowledgeHit[] = [];
   const portfolioChars = portfolioContext?.charCount ?? 0;
-  let usedChars = portfolioChars;
+  const orgGraphChars = organizationalGraphBlock?.length ?? 0;
+  let usedChars = dossierChars + portfolioChars + orgGraphChars;
 
-  // Allocate remaining company budget (up to 45% total including portfolio header) to BM25 depth chunks
+  // Allocate remaining company budget (up to 65% total including dossier + portfolio + org graph) to BM25 depth chunks
   const remainingCompanyCap =
-    isolatedCompanyHits.length > 0 ? Math.max(0, Math.floor(charBudget * 0.55) - portfolioChars) : 0;
+    isolatedCompanyHits.length > 0
+      ? Math.max(0, Math.floor(charBudget * 0.65) - dossierChars - portfolioChars - orgGraphChars)
+      : 0;
   let companyUsed = 0;
   for (const ch of isolatedCompanyHits) {
     const len = ch.relevantContent.length;
@@ -190,7 +252,57 @@ export async function assembleKnowledgeContext(
   const legacyPerformanceNormalizedCount = legacyNormAudit.filter((a) => a.beforeNature === null).length;
   const legacyPerformanceFlaggedCount = legacyNormAudit.filter((a) => a.flaggedForReview).length;
 
+  // Surface org graph missing-evidence / conflict notices without duplicating existing messages
+  if (rawOrgGraph && rawOrgGraph.normalizedQuery.detectedConcepts.length > 0) {
+    for (const mi of rawOrgGraph.missingInformation) {
+      if (!missingCompanyInformation.includes(mi)) missingCompanyInformation.push(mi);
+    }
+  }
+
+  const orgSourceRefs: KnowledgeSourceReference[] =
+    hasOrgGraphEvidence && rawOrgGraph
+      ? rawOrgGraph.evidence.map((ev) => ({
+          sourceDomain: 'company' as const,
+          companyId: resolvedCompanyId,
+          sourceId: ev.provenance.sourceDocumentId || ev.entityId,
+          documentId: ev.provenance.sourceDocumentId || ev.entityId,
+          parentEntityId: ev.entityId,
+          chunkId: ev.id,
+          title: ev.displayLabel,
+          verificationStatus: ev.verificationStatus,
+          retrievalScore: ev.relevanceScore,
+        }))
+      : [];
+
+  // Surface dossier integrity/isolation unavailability transparently (never silently ignore corrupted/mismatched dossier)
+  if (
+    activeDossierContext &&
+    !activeDossierContext.available &&
+    (activeDossierContext.status === 'integrity_failed' || activeDossierContext.status === 'company_mismatch')
+  ) {
+    missingCompanyInformation.push(
+      `Approved Company Dossier unavailable (${activeDossierContext.status}): ${activeDossierContext.unavailableReason || 'Failed integrity/scope verification'}. Falling back to existing Company Knowledge retrieval.`,
+    );
+  }
+
+  const dossierSourceRefs: KnowledgeSourceReference[] =
+    dossierIncluded && activeDossierContext
+      ? activeDossierContext.includedRecordIds.map((rid) => ({
+          sourceDomain: 'company' as const,
+          companyId: resolvedCompanyId,
+          sourceId: activeDossierContext.dossierVersionId || rid,
+          documentId: activeDossierContext.sourceDocumentIds[0] || rid,
+          parentEntityId: rid,
+          chunkId: `dossier:${activeDossierContext.dossierVersionId || 'active'}:${rid}`,
+          title: `Approved Dossier v${activeDossierContext.versionNumber} (${activeDossierContext.selectedSectionKeys.join(', ')})`,
+          verificationStatus: 'verified',
+          retrievalScore: 1,
+        }))
+      : [];
+
   const sourceReferences: KnowledgeSourceReference[] = [
+    ...dossierSourceRefs,
+    ...orgSourceRefs,
     ...budgetedCompany.map((h) => ({
       sourceDomain: 'company' as const,
       companyId: h.companyId,
@@ -215,16 +327,27 @@ export async function assembleKnowledgeContext(
   const context: AssembledKnowledgeContext = {
     professionalKnowledge: budgetedProfessional,
     companyKnowledge: budgetedCompany,
+    activeDossierContext,
     portfolioContext,
+    organizationalGraphBlock,
+    organizationalEvidenceCount: hasOrgGraphEvidence && rawOrgGraph ? rawOrgGraph.evidence.length : 0,
     missingCompanyInformation,
     conflicts: companyRes.conflicts,
     sourceReferences,
     contextMetadata: {
       resolvedCompanyId,
       taskIntent: params.taskIntent,
-      companyDataAvailable: counts.total > 0,
+      companyDataAvailable: counts.total > 0 || dossierIncluded,
+      activeDossierIncluded: dossierIncluded,
+      activeDossierVersionNumber: dossierIncluded ? activeDossierContext?.versionNumber : undefined,
+      activeDossierVersionId: dossierIncluded ? activeDossierContext?.dossierVersionId : undefined,
+      activeDossierCharsInjected: dossierChars,
+      activeDossierTruncated: dossierIncluded ? activeDossierContext?.truncatedByBudget : false,
+      activeDossierUnavailableReason: !dossierIncluded ? activeDossierContext?.unavailableReason : undefined,
       portfolioContextIncluded: Boolean(portfolioContext),
       portfolioCharsInjected: portfolioChars,
+      organizationalGraphIncluded: Boolean(organizationalGraphBlock),
+      organizationalGraphCharsInjected: orgGraphChars,
       legacyPerformanceNormalizedCount,
       legacyPerformanceFlaggedCount,
       deduplicatedCompanyChunks,
@@ -250,10 +373,14 @@ export function formatCompanyKnowledgePromptBlock(ctx: AssembledKnowledgeContext
   const verifiedFacts = ctx.companyKnowledge.filter((h) => h.verificationStatus === 'verified' && !h.isHistoricalFact);
   const historicalFacts = ctx.companyKnowledge.filter((h) => h.verificationStatus === 'verified' && h.isHistoricalFact);
   const unverifiedItems = ctx.companyKnowledge.filter((h) => h.verificationStatus !== 'verified');
+  const hasDossier = Boolean(ctx.activeDossierContext?.available && ctx.activeDossierContext.formattedBlock);
   const hasPortfolio = Boolean(ctx.portfolioContext && ctx.portfolioContext.formattedText);
+  const hasOrgGraph = Boolean(ctx.organizationalGraphBlock);
 
   if (
+    !hasDossier &&
     !hasPortfolio &&
+    !hasOrgGraph &&
     verifiedFacts.length === 0 &&
     historicalFacts.length === 0 &&
     unverifiedItems.length === 0 &&
@@ -264,8 +391,16 @@ export function formatCompanyKnowledgePromptBlock(ctx: AssembledKnowledgeContext
 
   const lines: string[] = [];
 
+  if (hasDossier && ctx.activeDossierContext) {
+    lines.push(ctx.activeDossierContext.formattedBlock);
+  }
+
   if (hasPortfolio && ctx.portfolioContext) {
-    lines.push(ctx.portfolioContext.formattedText);
+    lines.push(hasDossier ? `\n${ctx.portfolioContext.formattedText}` : ctx.portfolioContext.formattedText);
+  }
+
+  if (hasOrgGraph && ctx.organizationalGraphBlock) {
+    lines.push(`\n${ctx.organizationalGraphBlock}`);
   }
 
   if (verifiedFacts.length > 0 || historicalFacts.length > 0 || unverifiedItems.length > 0 || ctx.conflicts.length > 0) {
@@ -273,6 +408,7 @@ export function formatCompanyKnowledgePromptBlock(ctx: AssembledKnowledgeContext
     lines.push('GOVERNANCE RULES:');
     lines.push('- Verified Company Facts & Historical Business Data may be cited as confirmed company context.');
     lines.push('- Proposed / Needs-Review Company Items MUST NOT be presented as confirmed company facts.');
+    lines.push('- MULTI-ENTITY SEPARATION (Phase D1.1): Records tagged [EXTERNAL BUSINESS CONTEXT] belong to related/partner/external legal entities and MUST NEVER be presented as the primary company\'s internal organization, employees, positions, SOPs, or policies.');
     lines.push('- ANTI-DOUBLE-COUNTING FINANCIAL RULE: NEVER sum records tagged [AGGREGATE TOTAL] with their individual brand/shop component records for the same period. Always distinguish source_actual, source_reported_aggregate, estimated, and unconfirmed values.');
     lines.push('- Never invent missing company information; mark missing company data as NEEDS_CONFIRMATION.');
     lines.push('- Surface any source conflicts explicitly to the user.');
@@ -311,4 +447,133 @@ export function formatCompanyKnowledgePromptBlock(ctx: AssembledKnowledgeContext
   }
 
   return lines.join('\n');
+}
+
+export type KnowledgeSourceDomainTag =
+  | 'professional_kb'
+  | 'approved_dossier'
+  | 'company_portfolio'
+  | 'company_org_graph'
+  | 'company_chunks';
+
+export interface FlowCKnowledgeAttribution {
+  sourceDomainsUsed: KnowledgeSourceDomainTag[];
+  professionalCount: number;
+  companyChunkCount: number;
+  portfolioContextIncluded: boolean;
+  /** Truthful prompt guidance for Flow C matching the exact retrieved domains */
+  promptGuidance: string;
+  /** Truthful bilingual UI summary for the Knowledge Retrieval task step */
+  uiDetailEn: string;
+  uiDetailId: string;
+}
+
+/**
+ * Phase A4: Builds truthful, domain-separated Knowledge Attribution for Workflow Agent Flow C
+ * (and UI task status), distinguishing Professional Knowledge Library, Company Portfolio Context,
+ * and Company Knowledge BM25 document/entity chunks.
+ */
+export function buildFlowCKnowledgeAttribution(params: {
+  professionalCount: number;
+  assembledContext?: AssembledKnowledgeContext;
+  useActiveProject?: boolean;
+  ragCached?: boolean;
+  ragElapsedMs?: number;
+}): FlowCKnowledgeAttribution {
+  const profCount = Math.max(0, params.professionalCount || 0);
+  const companyChunkCount = params.assembledContext?.companyKnowledge?.length || 0;
+  const dossierCtx = params.assembledContext?.activeDossierContext;
+  const dossierIncluded = Boolean(dossierCtx?.available && dossierCtx.versionNumber);
+  const portfolioIncluded = Boolean(params.assembledContext?.contextMetadata?.portfolioContextIncluded);
+  const orgGraphIncluded = Boolean(params.assembledContext?.contextMetadata?.organizationalGraphIncluded);
+  const orgGraphCount = params.assembledContext?.organizationalEvidenceCount || 0;
+
+  const sourceDomainsUsed: KnowledgeSourceDomainTag[] = [];
+  if (profCount > 0) sourceDomainsUsed.push('professional_kb');
+  if (dossierIncluded) sourceDomainsUsed.push('approved_dossier');
+  if (portfolioIncluded) sourceDomainsUsed.push('company_portfolio');
+  if (orgGraphIncluded) sourceDomainsUsed.push('company_org_graph');
+  if (companyChunkCount > 0) sourceDomainsUsed.push('company_chunks');
+
+  // Prompt guidance — strictly truthful per domain
+  const guidanceParts: string[] = [];
+  if (profCount > 0) {
+    guidanceParts.push(
+      params.useActiveProject
+        ? `Professional Knowledge Library: ${profCount} section(s) retrieved below — adapt them to the project context and cite ONLY those retrieved sections.`
+        : `Professional Knowledge Library: ${profCount} section(s) retrieved below — apply them strictly to the user's question/industry context and cite ONLY those retrieved sections.`,
+    );
+  } else {
+    guidanceParts.push(
+      'Professional Knowledge Library: 0 sections retrieved — DO NOT claim you used the Professional Knowledge Library.',
+    );
+  }
+
+  if (dossierIncluded && dossierCtx) {
+    guidanceParts.push(
+      `Approved Company Dossier v${dossierCtx.versionNumber} (${dossierCtx.dossierVersionId}, ${dossierCtx.selectedSectionKeys.length} section(s): ${dossierCtx.selectedSectionKeys.join(', ')}) is provided below as Priority #1 read-only company context — preserve trust tags ([VERIFIED], [NEEDS_REVIEW], [CONFLICTING], [HISTORICAL], [INFERENCE], [UNKNOWN]), external scope labels, and citations; NEVER modify the dossier.`,
+    );
+  }
+  if (portfolioIncluded && companyChunkCount > 0) {
+    guidanceParts.push(
+      `Company Knowledge: Company Portfolio Context AND ${companyChunkCount} retrieved company chunk(s) are provided below — ground company-specific answers strictly in these Company Knowledge sources (preserving verification tags) and keep them separate from Professional Knowledge.`,
+    );
+  } else if (portfolioIncluded) {
+    guidanceParts.push(
+      'Company Knowledge: Company Portfolio Context (authoritative company orientation) is provided below without additional BM25 document chunks — ground company-specific answers in the Portfolio Context and DO NOT claim additional company document chunks were retrieved.',
+    );
+  } else if (companyChunkCount > 0) {
+    guidanceParts.push(
+      `Company Knowledge: ${companyChunkCount} retrieved company chunk(s) are provided below (no Company Portfolio Context header) — ground company-specific answers strictly in these retrieved chunks and preserve their verification status.`,
+    );
+  } else {
+    guidanceParts.push(
+      'Company Knowledge: none retrieved for this query — DO NOT fabricate company-specific facts or claim Company Knowledge was retrieved.',
+    );
+  }
+
+  // UI detail strings — strictly truthful
+  const enParts: string[] = [];
+  const idParts: string[] = [];
+  if (profCount > 0) {
+    const timing =
+      params.ragElapsedMs !== undefined
+        ? ` · ${params.ragCached ? 'Cached' : 'BM25/Keyword'} (${params.ragElapsedMs}ms)`
+        : '';
+    enParts.push(`Professional KB: ${profCount} section${profCount === 1 ? '' : 's'}${timing}`);
+    idParts.push(`Knowledge Library: ${profCount} bagian${timing}`);
+  }
+  if (dossierIncluded && dossierCtx) {
+    const secCount = dossierCtx.selectedSectionKeys.length;
+    const truncTag = dossierCtx.truncatedByBudget ? ' · budget-trimmed' : '';
+    enParts.push(`Approved Dossier v${dossierCtx.versionNumber} (${secCount} sec${truncTag})`);
+    idParts.push(`Dossier Disetujui v${dossierCtx.versionNumber} (${secCount} bagian${truncTag})`);
+  }
+  if (portfolioIncluded && companyChunkCount > 0) {
+    enParts.push(`Company Knowledge: Portfolio Context + ${companyChunkCount} chunk${companyChunkCount === 1 ? '' : 's'}`);
+    idParts.push(`Company Knowledge: Portfolio Context + ${companyChunkCount} chunk`);
+  } else if (portfolioIncluded) {
+    enParts.push('Company Knowledge: Portfolio Context');
+    idParts.push('Company Knowledge: Portfolio Context');
+  } else if (companyChunkCount > 0) {
+    enParts.push(`Company Knowledge: ${companyChunkCount} chunk${companyChunkCount === 1 ? '' : 's'}`);
+    idParts.push(`Company Knowledge: ${companyChunkCount} chunk`);
+  }
+
+  if (orgGraphIncluded) {
+    enParts.push(`Org Graph: ${orgGraphCount} relation${orgGraphCount === 1 ? '' : 's'}`);
+    idParts.push(`Graf Organisasi: ${orgGraphCount} relasi`);
+  }
+  const uiDetailEn = enParts.length ? enParts.join(' · ') : 'No matching Professional or Company Knowledge';
+  const uiDetailId = idParts.length ? idParts.join(' · ') : 'Tidak ada Knowledge Library atau Company Knowledge yang cocok';
+
+  return {
+    sourceDomainsUsed,
+    professionalCount: profCount,
+    companyChunkCount,
+    portfolioContextIncluded: portfolioIncluded,
+    promptGuidance: guidanceParts.join(' '),
+    uiDetailEn,
+    uiDetailId,
+  };
 }
