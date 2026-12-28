@@ -1000,16 +1000,21 @@ export function proposalDoc(
   const total = showBudget ? proposalTotal(pr) : 0;
   const bSum = summarizeBudget(pr, { approved: projectForWorkflow?.approvedBudget });
   const pri = priorityLabel(c.priority, tr).toLowerCase();
+  const budgetIsPending = Boolean(exportPlan?.pendingDisclosures.some((d) => d.component === 'budget'));
   const budgetPhraseEn = !showBudget
     ? ''
-    : bSum.partial
-      ? ` with a known cost of ${money(bSum.known)} (partial; ${bSum.tbdCount} TBD item(s) excluded)`
-      : ` with a proposed budget of ${money(total)}`;
+    : budgetIsPending && pr.budget.length === 0
+      ? ' with budget pending (unavailable)'
+      : bSum.partial
+        ? ` with a known cost of ${money(bSum.known)} (partial; ${bSum.tbdCount} TBD item(s) excluded)`
+        : ` with a proposed budget of ${money(total)}`;
   const budgetPhraseId = !showBudget
     ? ''
-    : bSum.partial
-      ? ` dengan biaya diketahui (known cost) sebesar ${money(bSum.known)} (parsial; ${bSum.tbdCount} item TBD belum termasuk)`
-      : ` dengan total usulan anggaran sebesar ${money(total)}`;
+    : budgetIsPending && pr.budget.length === 0
+      ? ' dengan anggaran berstatus pending (belum tersedia)'
+      : bSum.partial
+        ? ` dengan biaya diketahui (known cost) sebesar ${money(bSum.known)} (parsial; ${bSum.tbdCount} item TBD belum termasuk)`
+        : ` dengan total usulan anggaran sebesar ${money(total)}`;
   const timelinePhraseEn = showTimeline ? ` It runs from ${fmtDate(pr.startDate, lang)} to ${fmtDate(pr.endDate, lang)}` : '';
   const timelinePhraseId = showTimeline ? ` Proyek ini dijadwalkan pada ${fmtDate(pr.startDate, lang)} hingga ${fmtDate(pr.endDate, lang)}` : '';
   const summary = tr(
@@ -2079,10 +2084,14 @@ export function finalDoc(
     meta: [
       ['Department', p.department],
       ['Project Owner', p.owner],
-      [
-        'Timeline',
-        `${fmtDate(p.startDate || p.baselineStartDate || p.proposal?.startDate, lang)} – ${fmtDate(p.endDate || p.baselineEndDate || p.proposal?.endDate, lang)}`,
-      ],
+      ...(vis.timeline
+        ? [
+            [
+              'Timeline',
+              `${fmtDate(p.startDate || p.baselineStartDate || p.proposal?.startDate, lang)} – ${fmtDate(p.endDate || p.baselineEndDate || p.proposal?.endDate, lang)}`,
+            ] as [string, string],
+          ]
+        : []),
       [
         tr('Closure', 'Penutupan'),
         p.closure
@@ -2130,10 +2139,17 @@ export function finalDoc(
             <Tiles
               items={[
                 [tr('Activity Progress', 'Progress Aktivitas'), pct(p.overallProgress)],
-                [tr('Deliverables Recorded', 'Deliverables Tercatat'), delivLabel],
-                [tr('Approved Budget', 'Anggaran Disetujui'), money(fb.approved)],
-                [tr('Actual Expenditure', 'Realisasi'), money(fb.actual)],
-                [tr('Rating', 'Penilaian'), ev.rating ? `${ev.rating}/5` : '—'],
+                ...(vis.deliverables ? [[tr('Deliverables Recorded', 'Deliverables Tercatat'), delivLabel] as [string, string]] : []),
+                ...(vis.budget
+                  ? [
+                      [
+                        tr('Approved Budget', 'Anggaran Disetujui'),
+                        fb.isApproved ? money(fb.approved) : tr('Not Formally Approved', 'Belum Disetujui Formal'),
+                      ] as [string, string],
+                      [tr('Actual Expenditure', 'Realisasi'), money(fb.actual)] as [string, string],
+                    ]
+                  : []),
+                ...(vis.evaluation ? [[tr('Rating', 'Penilaian'), ev.rating ? `${ev.rating}/5` : '—'] as [string, string]] : []),
               ]}
             />
           </div>
