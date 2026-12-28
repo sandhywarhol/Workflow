@@ -4,6 +4,7 @@ import { readFileAsDataURL, uid, useDocT, usePatch, useStore, useT } from '../st
 import { Alerts, Badge, Card, Field, NumberInput, ProgressBar, Stat, TextArea, TextInput, useToast } from '../ui';
 import { DocView, finalDoc } from '../Docs';
 import { achievement, analyzeClosureState, categoryBreakdown, finalBudget, isLowerBetter, kpiStatus, todayISO } from '../calc';
+import { isComponentApplicable, validateProjectClosureForWorkflow } from '../workflow/adaptiveConfig';
 import { finalBudgetLabel, finalBudgetTone, fmtDate, fmtDateTime, kpiStatusLabel, kpiTone, money, pct } from '../format';
 
 /* ---------------- KPI ---------------- */
@@ -279,17 +280,19 @@ export function FinalReport({ p, ro }: { p: Project; ro: boolean }) {
   };
 
   const close = (status: 'completed' | 'cancelled') => {
-    const e: string[] = [];
-    if (status === 'completed' && !p.evaluation.rating) e.push(tr('Give the Overall Project Rating in Project Evaluation first', 'Isi Overall Project Rating di Project Evaluation terlebih dahulu'));
+    const e = validateProjectClosureForWorkflow(p, status, tr);
     setErrors(e);
     if (e.length) return;
     const closeDate = todayISO();
-    const unmeasured = p.kpiTargets.filter((k) => p.kpiResults[k.id]?.actual == null).length;
+    const kpiApplicable = isComponentApplicable(p, 'kpi');
+    const delivApplicable = isComponentApplicable(p, 'deliverables');
+    const timelineApplicable = isComponentApplicable(p, 'timeline');
+    const unmeasured = kpiApplicable ? p.kpiTargets.filter((k) => p.kpiResults[k.id]?.actual == null).length : 0;
     const ca = analyzeClosureState(p, closeDate);
     const closureMode: 'full_completion' | 'administrative_closure' =
       status === 'cancelled' ? 'administrative_closure' : ca.isFullCompletion ? 'full_completion' : 'administrative_closure';
     const warnParts: string[] = [];
-    if (status === 'completed' && unmeasured) {
+    if (status === 'completed' && kpiApplicable && unmeasured) {
       warnParts.push(tr(`${unmeasured} KPI not measured yet.`, `${unmeasured} KPI belum diukur.`));
     }
     if (status === 'completed' && ca.incompleteActivities.length > 0) {
@@ -300,7 +303,7 @@ export function FinalReport({ p, ro }: { p: Project; ro: boolean }) {
         ),
       );
     }
-    if (status === 'completed' && ca.deliverablesIncomplete) {
+    if (status === 'completed' && delivApplicable && ca.deliverablesIncomplete) {
       warnParts.push(
         tr(
           `Deliverables recorded: ${ca.deliverablesCompleted}/${ca.deliverablesTarget} outputs.`,
@@ -308,7 +311,7 @@ export function FinalReport({ p, ro }: { p: Project; ro: boolean }) {
         ),
       );
     }
-    if (status === 'completed' && ca.milestonesIncomplete) {
+    if (status === 'completed' && timelineApplicable && ca.milestonesIncomplete) {
       warnParts.push(
         tr(
           `Milestones recorded: ${ca.milestonesCompleted}/${ca.milestonesTotal}.`,

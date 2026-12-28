@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { newProject, useStore, useT, useWorkspace } from '../store';
 import { Alerts, Badge, BackLink, Card, Empty, Field, PageHeader, ProgressBar, Select, TextArea, TextInput, useToast } from '../ui';
 import { Origin, Priority, Project, ProjectCore, WorkflowProfileId } from '../types';
-import { WORKFLOW_PROFILE_PRESETS } from '../workflow/adaptiveConfig';
+import { WORKFLOW_PROFILE_PRESETS, canAccessProjectPhase } from '../workflow/adaptiveConfig';
 import { budgetOf, healthOf, isApproved } from '../calc';
 import { fmtDate, healthLabel, healthTone, money, pct, priorityLabel, statusLabel, statusTone } from '../format';
 import { projectHome } from '../Shell';
@@ -349,7 +349,12 @@ export function HubPlanning() {
 export function HubMonitoring() {
   const ws = useWorkspace();
   const { tr } = useT();
-  const list = ws.projects.filter((p) => p.status === 'executing');
+  const list = ws.projects.filter(
+    (p) =>
+      p.status !== 'completed' &&
+      p.status !== 'cancelled' &&
+      (p.status === 'executing' || canAccessProjectPhase(p, 'monitoring')),
+  );
   return (
     <div>
       <PageHeader
@@ -385,7 +390,7 @@ export function HubMonitoring() {
 export function HubReports() {
   const ws = useWorkspace();
   const { tr, lang } = useT();
-  const list = ws.projects.filter((p) => isApproved(p));
+  const list = ws.projects.filter((p) => canAccessProjectPhase(p, 'reports'));
   const docs = ws.projects.flatMap((p) => [
     ...p.versions.map((v) => ({
       key: v.id,

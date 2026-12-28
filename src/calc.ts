@@ -1,4 +1,5 @@
 import { Activity, BudgetSnapshot, Direction, Kpi, Project, Proposal } from './types';
+import { isComponentApplicable } from './workflow/adaptiveConfig';
 
 export const WARN_THRESHOLD = 80;
 
@@ -92,13 +93,14 @@ export function healthOf(p: Project, today = todayISO()) {
       ),
   );
   const b = budgetOf(p);
+  const budgetApplicable = isComponentApplicable(p, 'budget');
   const reasons: { key: HealthReason; count: number }[] = [];
   if (overdue.length) reasons.push({ key: 'overdue', count: overdue.length });
   if (milestoneRisks.length) reasons.push({ key: 'milestone', count: milestoneRisks.length });
-  if (b.status === 'warning') reasons.push({ key: 'warning', count: 1 });
-  if (b.status === 'over') reasons.push({ key: 'over', count: 1 });
+  if (budgetApplicable && b.status === 'warning') reasons.push({ key: 'warning', count: 1 });
+  if (budgetApplicable && b.status === 'over') reasons.push({ key: 'over', count: 1 });
   const level: 'good' | 'attention' | 'risk' =
-    b.status === 'over' || overdue.length >= 3 ? 'risk' : reasons.length ? 'attention' : 'good';
+    (budgetApplicable && b.status === 'over') || overdue.length >= 3 ? 'risk' : reasons.length ? 'attention' : 'good';
   return { level, reasons, overdue };
 }
 
@@ -182,12 +184,14 @@ export function analyzeClosureState(p: Project, asOfDate?: string): ClosureAnaly
   const upcomingAtClosure = incompleteActivities.filter((a) => Boolean(a.dueDate && a.dueDate > refDate));
 
   const deliv = deliverableCompletionSummary(p);
-  const deliverablesIncomplete = deliv.totalTarget > 0 && deliv.totalCompleted < deliv.totalTarget;
+  const delivApplicable = isComponentApplicable(p, 'deliverables');
+  const deliverablesIncomplete = delivApplicable && deliv.totalTarget > 0 && deliv.totalCompleted < deliv.totalTarget;
 
   const effMilestones = p.milestones?.length ? p.milestones : p.proposal?.milestones || [];
   const milestonesTotal = effMilestones.length;
   const milestonesCompleted = effMilestones.filter((m) => Boolean(p.milestoneCompletion?.[m.id]?.completed)).length;
-  const milestonesIncomplete = milestonesTotal > 0 && milestonesCompleted < milestonesTotal;
+  const timelineApplicable = isComponentApplicable(p, 'timeline');
+  const milestonesIncomplete = timelineApplicable && milestonesTotal > 0 && milestonesCompleted < milestonesTotal;
 
   const isFullCompletion =
     incompleteActivities.length === 0 &&

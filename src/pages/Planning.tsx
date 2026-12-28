@@ -15,6 +15,11 @@ import { runPreflight } from '../ai/agent/preflight';
 import { buildVerifyResolveState } from '../ai/verifyResolve/verifyResolveEngine';
 import { VerifyResolveModal } from '../ai/verifyResolve/VerifyResolveModal';
 import { CostType } from '../types';
+import {
+  isComponentApplicable,
+  validateAssessmentForWorkflow,
+  validateProposalStepForWorkflow,
+} from '../workflow/adaptiveConfig';
 
 const snapshotOf = (p: Project): Snapshot =>
   JSON.parse(
@@ -47,20 +52,7 @@ export function Assessment({ p, ro }: { p: Project; ro: boolean }) {
   const A = (x: Partial<AssessmentT>) => patch((d) => void Object.assign(d.assessment, x));
 
   const save = () => {
-    const e: string[] = [];
-    const req: [string, string][] = [
-      [a.background, tr('Business Background', 'Latar Belakang Bisnis')],
-      [a.problem, tr('Problem / Opportunity', 'Masalah / Peluang')],
-      [a.objective, tr('Project Objective', 'Tujuan Proyek')],
-      [a.audience, tr('Target Audience', 'Target Audiens')],
-      [a.outcome, tr('Expected Outcome', 'Hasil yang Diharapkan')],
-      [a.includedScope, tr('Included Scope', 'Included Scope')],
-    ];
-    req.forEach(([v, l]) => !v.trim() && e.push(`${l} ${tr('is required', 'wajib diisi')}`));
-    if (!a.kpis.length) e.push(tr('Add at least one KPI', 'Tambahkan minimal satu KPI'));
-    a.kpis.forEach((k, i) => {
-      if (!k.name.trim() || k.target == null) e.push(tr(`KPI #${i + 1} needs a name and target value`, `KPI #${i + 1} perlu nama dan nilai target`));
-    });
+    const e = validateAssessmentForWorkflow(p, tr);
     setErrors(e);
     if (e.length) return;
     patch(
@@ -239,45 +231,7 @@ export function ProposalBuilder({ p, ro }: { p: Project; ro: boolean }) {
     tr('Expected Results', 'Hasil yang Diharapkan'),
   ];
 
-  const validate = (s: number): string[] => {
-    const e: string[] = [];
-    if (s === 1) {
-      if (!pr.approach.trim()) e.push(tr('Describe the strategic approach', 'Jelaskan pendekatan strategis'));
-      if (!pr.rationale.trim()) e.push(tr('Explain why this approach was chosen', 'Jelaskan alasan pemilihan pendekatan'));
-    }
-    if (s === 2) {
-      if (!pr.activities.length) e.push(tr('Add at least one activity', 'Tambahkan minimal satu aktivitas'));
-      pr.activities.forEach((a, i) => {
-        if (!a.name.trim() || !a.deliverable.trim() || !a.pic.trim())
-          e.push(tr(`Activity #${i + 1} needs a name, deliverable, and PIC`, `Aktivitas #${i + 1} perlu nama, deliverable, dan PIC`));
-      });
-    }
-    if (s === 3) {
-      if (!pr.startDate || !pr.endDate) e.push(tr('Project start and end dates are required', 'Tanggal mulai dan selesai proyek wajib diisi'));
-      else if (pr.endDate < pr.startDate) e.push(tr('End date must be after start date', 'Tanggal selesai harus setelah tanggal mulai'));
-      pr.activities.forEach((a, i) => {
-        if (!a.startDate || !a.dueDate) e.push(tr(`Activity #${i + 1} needs start and due dates`, `Aktivitas #${i + 1} perlu tanggal mulai dan tenggat`));
-        else if (a.dueDate < a.startDate) e.push(tr(`Activity #${i + 1}: due date is before start date`, `Aktivitas #${i + 1}: tenggat sebelum tanggal mulai`));
-        else if (pr.startDate && pr.endDate && (a.startDate < pr.startDate || a.dueDate > pr.endDate))
-          e.push(tr(`Activity #${i + 1} is outside the project period`, `Aktivitas #${i + 1} di luar periode proyek`));
-      });
-      pr.milestones.forEach((m, i) => {
-        if (!m.name.trim() || !m.date) e.push(tr(`Milestone #${i + 1} needs a name and date`, `Milestone #${i + 1} perlu nama dan tanggal`));
-      });
-    }
-    if (s === 4) {
-      if (!pr.budget.length) e.push(tr('Add at least one budget item (the total may be Rp0)', 'Tambahkan minimal satu item anggaran (total boleh Rp0)'));
-      pr.budget.forEach((b, i) => {
-        if (!b.category.trim() || b.amount == null || Number.isNaN(b.amount) || b.amount < 0)
-          e.push(tr(`Budget item #${i + 1} needs a category and a valid amount`, `Item anggaran #${i + 1} perlu kategori dan jumlah valid`));
-      });
-    }
-    if (s === 5) {
-      if (!p.assessment.kpis.length || p.assessment.kpis.some((k) => !k.name.trim()))
-        e.push(tr('Every KPI needs a name; at least one KPI is required', 'Setiap KPI perlu nama; minimal satu KPI'));
-    }
-    return e;
-  };
+  const validate = (s: number): string[] => validateProposalStepForWorkflow(p, s, tr);
 
   const next = () => {
     const e = validate(step);
@@ -1069,6 +1023,7 @@ export function ProposalPreview({ p }: { p: Project }) {
     referenceDate: snap.proposal.facts?.createdOn || todayISO(),
     lang,
     autoCorrections: snap.proposal.preflight?.autoCorrections,
+    workflowConfig: p.workflowConfig,
   });
 
   const startRevision = () => {
@@ -1459,8 +1414,10 @@ export function Approval({ p }: { p: Project }) {
     const e: string[] = [];
     if (!f.reviewer.trim()) e.push(tr('Reviewer is required', 'Reviewer wajib diisi'));
     if (!f.decisionDate) e.push(tr('Decision date is required', 'Tanggal keputusan wajib diisi'));
-    if (f.decision === 'Approved' && (f.approvedBudget == null || f.approvedBudget < 0))
+    if (f.decision === 'Approved' && isComponentApplicable(p, 'budget') && (f.approvedBudget == null || f.approvedBudget < 0))
       e.push(tr('Approved Budget is required when approving', 'Approved Budget wajib diisi saat menyetujui'));
+    if (f.decision === 'Approved' && f.approvedBudget != null && f.approvedBudget < 0)
+      e.push(tr('Approved Budget must be 0 or greater', 'Approved Budget tidak boleh negatif'));
     if ((f.decision === 'Revision' || f.decision === 'Rejected') && !f.comments.trim())
       e.push(tr('Add comments for revision or rejection', 'Isi catatan untuk revisi atau penolakan'));
     setErrors(e);

@@ -1,10 +1,13 @@
-import { ReactNode } from 'react';
+import { ReactNode, useState } from 'react';
 import { NavLink, useNavigate, useParams } from 'react-router-dom';
 import { Project, Status } from './types';
 import { useProject, useStore, useT, useWorkspace } from './store';
 import { Badge, BackLink, Empty, PageHeader, cx, useToast } from './ui';
+import { IconSettings } from './icons';
 import { statusLabel, statusTone } from './format';
 import { isApproved } from './calc';
+import { canAccessProjectPhase } from './workflow/adaptiveConfig';
+import { ProjectWorkflowSettingsModal } from './components/ProjectWorkflowSettingsModal';
 
 export type Phase = 'planning' | 'monitoring' | 'reports';
 export interface StepDef {
@@ -30,6 +33,7 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
   const { tr } = useT();
   const nav = useNavigate();
   const toast = useToast();
+  const [wfSettingsOpen, setWfSettingsOpen] = useState(false);
   if (!p)
     return (
       <Empty
@@ -43,7 +47,7 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
     phase === 'planning'
       ? !p.revisingProposal && ['in_review', 'executing', 'completed', 'cancelled', 'rejected'].includes(p.status)
       : closed;
-  const blocked = phase !== 'planning' && !isApproved(p);
+  const blocked = !canAccessProjectPhase(p, phase);
 
   const deleteProject = () => {
     const msg = tr(
@@ -94,6 +98,14 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
               </select>
             )}
             <Badge tone={statusTone(p.status)}>{statusLabel(p.status, tr)}</Badge>
+            <button
+              type="button"
+              className="btn ghost sm"
+              data-testid="open-workflow-settings-btn"
+              onClick={() => setWfSettingsOpen(true)}
+            >
+              <IconSettings /> {tr('Workflow Settings', 'Pengaturan Workflow')}
+            </button>
             <button type="button" className="btn ghost sm danger-text" onClick={deleteProject}>
               {tr('Delete Project', 'Hapus Proyek')}
             </button>
@@ -122,6 +134,9 @@ export function ProjectShell({ phase, steps, title }: { phase: Phase; steps: Ste
         />
       ) : (
         cur.render(p, ro)
+      )}
+      {wfSettingsOpen && (
+        <ProjectWorkflowSettingsModal project={p} onClose={() => setWfSettingsOpen(false)} />
       )}
     </div>
   );

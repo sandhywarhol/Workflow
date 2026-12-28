@@ -6,8 +6,11 @@ import {
   PreflightReport,
   Proposal,
   ProjectFacts,
+  ProjectWorkflowConfig,
   TimelineGapKind,
+  WorkflowComponentKey,
 } from '../../types';
+import { resolveProjectWorkflowConfig } from '../../workflow/adaptiveConfig';
 import {
   areKpisSemanticallyEquivalent,
   canonicalDeliverableKey,
@@ -137,6 +140,8 @@ interface PreflightInput {
   /** Optional reported totals for external/rendered arithmetic integrity checks */
   reportedTotal?: number;
   reportedRemaining?: number;
+  /** Optional adaptive workflow configuration (Phase F2; omitted for legacy virtual standard_full) */
+  workflowConfig?: ProjectWorkflowConfig;
 }
 
 export function runPreflight(input: PreflightInput): PreflightReport {
@@ -970,6 +975,46 @@ export function runPreflight(input: PreflightInput): PreflightReport {
   criticalIssues.length = 0;
   criticalIssues.push(...uniqCrit);
   add('conflicts', 'Tidak ada konflik belum selesai', open.length || critFacts.length || sc.length ? 'fail' : 'pass', open.length || critFacts.length ? `${uniqClar.length || (open.length + critFacts.length)} konflik menunggu klarifikasi pengguna` : 'Tidak ada konflik terbuka.');
+
+  // Phase F2: Respect configured workflow requirements (Not Applicable / Optional empty) without altering legacy behavior
+  if (input.workflowConfig) {
+    const wf = resolveProjectWorkflowConfig({
+      workflowConfig: input.workflowConfig,
+      createdAt: referenceDate,
+    });
+    const checkToComp: Partial<Record<string, { comp: WorkflowComponentKey; isEmpty: boolean; issueRe: RegExp }>> = {
+      budget: { comp: 'budget', isEmpty: pr.budget.length === 0, issueRe: /budget|anggaran|ceiling/i },
+      kpi: { comp: 'kpi', isEmpty: a.kpis.length === 0, issueRe: /\bkpi\b/i },
+      timeline: { comp: 'timeline', isEmpty: !pr.startDate && !pr.endDate && acts.length === 0, issueRe: /jadwal|timeline|tanggal|milestone/i },
+      pic: { comp: 'pic', isEmpty: acts.length === 0, issueRe: /\bpic\b/i },
+    };
+
+    for (const ck of checks) {
+      const mapping = checkToComp[ck.id];
+      if (!mapping) continue;
+      const req = wf.components[mapping.comp].requirement;
+      if (req === 'not_applicable') {
+        ck.status = 'pass';
+        ck.detail = lang === 'en'
+          ? 'Not Applicable (excluded by project workflow configuration).'
+          : 'Tidak Berlaku (dikecualikan oleh konfigurasi workflow proyek).';
+        for (let i = criticalIssues.length - 1; i >= 0; i--) {
+          if (mapping.issueRe.test(criticalIssues[i])) criticalIssues.splice(i, 1);
+        }
+        for (let i = warnings.length - 1; i >= 0; i--) {
+          if (mapping.issueRe.test(warnings[i])) warnings.splice(i, 1);
+        }
+      } else if (req === 'optional' && mapping.isEmpty && ck.status === 'fail') {
+        ck.status = 'pass';
+        ck.detail = lang === 'en'
+          ? 'Optional (empty — does not block progression).'
+          : 'Opsional (kosong — tidak menghambat progres).';
+        for (let i = criticalIssues.length - 1; i >= 0; i--) {
+          if (mapping.issueRe.test(criticalIssues[i])) criticalIssues.splice(i, 1);
+        }
+      }
+    }
+  }
 
   return {
     ready: !checks.some((c) => c.status === 'fail'),
