@@ -1032,7 +1032,7 @@ export function ProposalPreview({ p }: { p: Project }) {
 
   const snap = v ? v.snapshot : snapshotOf(p);
   const linkedStoryboards = (state.storyboards || []).filter((sb) => sb.projectId === p.id);
-  const doc = proposalDoc(snap, v?.version, dtr, docLang, state.receipts, true, linkedStoryboards);
+  const doc = proposalDoc(snap, v?.version, dtr, docLang, state.receipts, true, linkedStoryboards, p);
   const preflight = runPreflight({
     projectName: snap.core.name,
     projectOwner: snap.core.owner,

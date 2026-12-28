@@ -8,6 +8,7 @@ import { getMetadataAuthorityLabel, totalDeliverableOutputs } from './ai/agent/f
 import { classifyKpiGroup } from './ai/agent/finalize';
 import { getFinalApprovalSummary, stripInternalAiLabels } from './ai/finalApproval/finalApprovalEngine';
 import { FinalApprovalModal } from './ai/finalApproval/FinalApprovalModal';
+import { resolveDocumentExportPlan } from './workflow/documentExport';
 import { useDocT, useStore, useT, useWorkspace } from './store';
 import { getCompanyLogoDataUrlWithMeta, useCompanyLogo } from './companyLogos';
 import {
@@ -179,7 +180,8 @@ export function DocView({
   const { docLang, setDocLang } = useDocT();
   const [pres, setPres] = useState(false);
   const [finalApprovalOpen, setFinalApprovalOpen] = useState(false);
-  const faSummary = project ? getFinalApprovalSummary(project) : null;
+  const exportPlan = project ? resolveDocumentExportPlan(project) : null;
+  const faSummary = exportPlan?.finalApprovalSummary ?? (project ? getFinalApprovalSummary(project) : null);
 
   const docCompanyId = project?.companyId || ws.activeCompanyId;
   const docCompany = docCompanyId ? (state.companies || []).find((c) => c.id === docCompanyId) : undefined;
@@ -263,8 +265,15 @@ export function DocView({
   };
 
   const exportPdf = async () => {
-    // If bound to a project with pending Final Approval items, open the centralized review popup first
-    if (project && faSummary && !faSummary.isFinal && faSummary.pendingCount > 0) {
+    // Phase F5: Allow Draft PDF export when explicit Pending items exist (disclosed via banner & table).
+    // Preserve Final Approval review popup for non-finalized projects without explicit Pending disclosure.
+    if (
+      project &&
+      faSummary &&
+      !faSummary.isFinal &&
+      faSummary.pendingCount > 0 &&
+      (exportPlan?.pendingDisclosures.length ?? 0) === 0
+    ) {
       setFinalApprovalOpen(true);
       return;
     }
@@ -320,11 +329,13 @@ export function DocView({
             data-testid="btn-doc-final-approval"
             onClick={() => setFinalApprovalOpen(true)}
           >
-            {faSummary.isFinal
+            {exportPlan?.isFinal
               ? tr('✓ Final Document', '✓ Dokumen Final')
-              : faSummary.pendingCount > 0
-                ? tr(`Final Approval (${faSummary.pendingCount})`, `Final Approval (${faSummary.pendingCount})`)
-                : tr('Finalize Document', 'Finalisasi Dokumen')}
+              : exportPlan?.pendingBannerText
+                ? exportPlan.pendingBannerText
+                : faSummary.pendingCount > 0
+                  ? tr(`Final Approval (${faSummary.pendingCount})`, `Final Approval (${faSummary.pendingCount})`)
+                  : tr('Finalize Document', 'Finalisasi Dokumen')}
           </button>
         )}
         <button className="btn" onClick={exportPdf}>
@@ -379,6 +390,87 @@ export function DocView({
             })}
           </div>
         </div>
+
+        {/* Phase F5: Restrained Editorial Pending Banner & Compact Pending Disclosure */}
+        {exportPlan?.pendingBannerText && (
+          <div
+            className="doc-sec-wrap"
+            data-testid="doc-pending-disclosure"
+            style={{
+              margin: '12px 0 6px',
+              padding: '12px 16px',
+              background: '#f8f8f6',
+              border: '1px solid #d6d5cf',
+              borderLeft: '3px solid #1e3a5f',
+              borderRadius: 6,
+            }}
+          >
+            <div style={{ fontSize: '9.5pt', fontWeight: 700, color: '#1e3a5f', letterSpacing: '0.02em', marginBottom: 6 }}>
+              {exportPlan.pendingBannerText}
+            </div>
+            <div style={{ fontSize: '8.2pt', color: '#475569', marginBottom: 8 }}>
+              {docLang === 'en'
+                ? 'The following applicable components are currently marked Pending and remain unavailable in this draft export. Missing values have not been fabricated.'
+                : 'Komponen relevan berikut sedang berstatus Pending dan belum tersedia pada ekspor draf ini. Nilai yang belum tersedia tidak dibuat-buat.'}
+            </div>
+            <table style={{ width: '100%', fontSize: '8pt' }}>
+              <thead>
+                <tr>
+                  <th>{docLang === 'en' ? 'Component' : 'Komponen'}</th>
+                  <th>{docLang === 'en' ? 'Missing Information' : 'Informasi Belum Tersedia'}</th>
+                  <th>{docLang === 'en' ? 'Pending Reason' : 'Alasan Pending'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {exportPlan.pendingDisclosures.map((pd) => (
+                  <tr key={pd.component}>
+                    <td><b>{pd.componentLabel[docLang]}</b></td>
+                    <td>{pd.missingField[docLang]}</td>
+                    <td>{pd.pendingReason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* Phase F5: Restrained Unaccepted Agent Proposed Exclusion Notice */}
+        {exportPlan && exportPlan.agentProposed.excludedDraftCount > 0 && exportPlan.agentProposed.disclosureText && (
+          <div
+            data-testid="doc-agent-proposed-disclosure"
+            style={{
+              margin: '6px 0',
+              padding: '8px 14px',
+              background: '#f9f9f7',
+              border: '1px solid #e2e0da',
+              borderRadius: 6,
+              fontSize: '8pt',
+              color: '#475569',
+            }}
+          >
+            <b>{docLang === 'en' ? 'Document Integrity Note' : 'Catatan Integritas Dokumen'}:</b>{' '}
+            {exportPlan.agentProposed.disclosureText[docLang]}
+          </div>
+        )}
+
+        {/* Phase F5: Accurate Self-Authorization Notice (Never Presented as Formal Management Approval) */}
+        {exportPlan?.authorization.mode === 'self_authorized_no_formal_approval' && (
+          <div
+            data-testid="doc-self-authorization-disclosure"
+            style={{
+              margin: '6px 0',
+              padding: '8px 14px',
+              background: '#f8f8f6',
+              border: '1px solid #d6d5cf',
+              borderLeft: '3px solid #475569',
+              borderRadius: 6,
+              fontSize: '8pt',
+              color: '#334155',
+            }}
+          >
+            <b>{exportPlan.authorization.label[docLang]}:</b> {exportPlan.authorization.detail[docLang]}
+          </div>
+        )}
 
         {doc.sections.map((s, i) => (
           <div key={i} className="doc-sec-wrap">
@@ -891,22 +983,38 @@ export function proposalDoc(
   media: Record<string, { name: string; type: string; data: string }> = {},
   includeTeam = true,
   storyboards: Storyboard[] = [],
+  projectForWorkflow?: Project,
 ): DocData {
   const { core: c, assessment: a, proposal: pr } = s;
-  const isFinalDoc = pr.finalApproval?.status === 'final';
+  const exportPlan = projectForWorkflow ? resolveDocumentExportPlan(projectForWorkflow) : null;
+  const vis = exportPlan?.visibility;
+  const showObjectives = vis ? vis.objectives || vis.scope : true;
+  const showDeliverables = vis ? vis.deliverables : true;
+  const showTimeline = vis ? vis.timeline : true;
+  const showBudget = vis ? vis.budget : true;
+  const showKpi = vis ? vis.kpi : true;
+  const showPic = vis ? vis.pic : true;
+  const showStoryboard = vis ? vis.storyboard : true;
+  const isFinalDoc = exportPlan ? exportPlan.isFinal : pr.finalApproval?.status === 'final';
   const cleanText = (txt: string) => (isFinalDoc ? stripInternalAiLabels(txt) : txt);
-  const total = proposalTotal(pr);
-  const bSum = summarizeBudget(pr);
+  const total = showBudget ? proposalTotal(pr) : 0;
+  const bSum = summarizeBudget(pr, { approved: projectForWorkflow?.approvedBudget });
   const pri = priorityLabel(c.priority, tr).toLowerCase();
-  const budgetPhraseEn = bSum.partial
-    ? `a known cost of ${money(bSum.known)} (partial; ${bSum.tbdCount} TBD item(s) excluded)`
-    : `a proposed budget of ${money(total)}`;
-  const budgetPhraseId = bSum.partial
-    ? `biaya diketahui (known cost) sebesar ${money(bSum.known)} (parsial; ${bSum.tbdCount} item TBD belum termasuk)`
-    : `total usulan anggaran sebesar ${money(total)}`;
+  const budgetPhraseEn = !showBudget
+    ? ''
+    : bSum.partial
+      ? ` with a known cost of ${money(bSum.known)} (partial; ${bSum.tbdCount} TBD item(s) excluded)`
+      : ` with a proposed budget of ${money(total)}`;
+  const budgetPhraseId = !showBudget
+    ? ''
+    : bSum.partial
+      ? ` dengan biaya diketahui (known cost) sebesar ${money(bSum.known)} (parsial; ${bSum.tbdCount} item TBD belum termasuk)`
+      : ` dengan total usulan anggaran sebesar ${money(total)}`;
+  const timelinePhraseEn = showTimeline ? ` It runs from ${fmtDate(pr.startDate, lang)} to ${fmtDate(pr.endDate, lang)}` : '';
+  const timelinePhraseId = showTimeline ? ` Proyek ini dijadwalkan pada ${fmtDate(pr.startDate, lang)} hingga ${fmtDate(pr.endDate, lang)}` : '';
   const summary = tr(
-    `${c.name} is a ${pri} priority project of ${c.department}, owned by ${c.owner}${pr.facts?.projectLead ? ` (Project Lead: ${pr.facts.projectLead})` : ''}. It runs from ${fmtDate(pr.startDate, lang)} to ${fmtDate(pr.endDate, lang)} with ${budgetPhraseEn}.`,
-    `${c.name} merupakan proyek berprioritas ${pri} dari departemen ${c.department} dengan Project Owner ${c.owner}${pr.facts?.projectLead ? ` (Project Lead: ${pr.facts.projectLead})` : ''}. Proyek ini dijadwalkan pada ${fmtDate(pr.startDate, lang)} hingga ${fmtDate(pr.endDate, lang)} dengan ${budgetPhraseId}.`,
+    `${c.name} is a ${pri} priority project of ${c.department}, owned by ${c.owner}${pr.facts?.projectLead ? ` (Project Lead: ${pr.facts.projectLead})` : ''}.${timelinePhraseEn}${budgetPhraseEn}${timelinePhraseEn || budgetPhraseEn ? '.' : ''}`,
+    `${c.name} merupakan proyek berprioritas ${pri} dari departemen ${c.department} dengan Project Owner ${c.owner}${pr.facts?.projectLead ? ` (Project Lead: ${pr.facts.projectLead})` : ''}.${timelinePhraseId}${budgetPhraseId}${timelinePhraseId || budgetPhraseId ? '.' : ''}`,
   );
   const deliverables = pr.deliverables?.length ? pr.deliverables : pr.facts?.deliverables || [];
   const remainingBudget = bSum.proposedHeadroom;
@@ -935,8 +1043,8 @@ export function proposalDoc(
       ['Priority', `${priorityLabel(c.priority, tr)} (${prioAuth})`],
       ...(pr.facts?.projectLead ? [['Project Lead', pr.facts.projectLead] as [string, string]] : []),
       ['Metadata Authority', `Dept: ${deptAuth} · Owner: ${ownerAuth}`],
-      ['Timeline', `${fmtDate(pr.startDate, lang)} – ${fmtDate(pr.endDate, lang)}`],
-      [tr('Version', 'Versi'), version ? `v${version}` : tr('Draft', 'Draf')],
+      ...(showTimeline ? [['Timeline', `${fmtDate(pr.startDate, lang)} – ${fmtDate(pr.endDate, lang)}`] as [string, string]] : []),
+      [tr('Version', 'Versi'), version ? `v${version}` : exportPlan?.pendingBannerText || tr('Draft', 'Draf')],
     ],
     filename: `Proposal-${slug(c.name)}${version ? '-v' + version : ''}`,
     sections: [
@@ -977,23 +1085,29 @@ export function proposalDoc(
           </div>
         ),
       },
-      {
-        heading: 'Project Objectives',
-        icon: <IconTarget />,
-        body: (
-          <div className="doc-stack">
-            <Box icon={<IconTarget />} label="Objective" text={a.objective} accent />
-            <div className="doc-grid-2">
-              <Box icon={<IconUsers />} label="Target Audience" text={a.audience} />
-              <Box icon={<IconSpark />} label="Expected Outcome" text={a.outcome} />
-            </div>
-            <div className="doc-grid-2">
-              <Box icon={<IconCheck />} label="Included Scope" text={a.includedScope} />
-              <Box icon={<IconBan />} label="Excluded Scope" text={a.excludedScope} />
-            </div>
-          </div>
-        ),
-      },
+      ...(showObjectives
+        ? [
+            {
+              heading: 'Project Objectives',
+              icon: <IconTarget />,
+              body: (
+                <div className="doc-stack">
+                  <Box icon={<IconTarget />} label="Objective" text={a.objective} accent />
+                  <div className="doc-grid-2">
+                    <Box icon={<IconUsers />} label="Target Audience" text={a.audience} />
+                    <Box icon={<IconSpark />} label="Expected Outcome" text={a.outcome} />
+                  </div>
+                  {(!vis || vis.scope) && (
+                    <div className="doc-grid-2">
+                      <Box icon={<IconCheck />} label="Included Scope" text={a.includedScope} />
+                      <Box icon={<IconBan />} label="Excluded Scope" text={a.excludedScope} />
+                    </div>
+                  )}
+                </div>
+              ),
+            } as DocSection,
+          ]
+        : []),
       {
         heading: 'Strategic Approach',
         icon: <IconCompass />,
@@ -1147,7 +1261,7 @@ export function proposalDoc(
           );
         })(),
       },
-      ...(deliverables.length > 0
+      ...(showDeliverables && deliverables.length > 0
         ? [
             {
               heading: tr('Project Deliverables', 'Daftar Deliverables Proyek'),
@@ -1216,9 +1330,11 @@ export function proposalDoc(
             } as DocSection,
           ]
         : []),
-      {
-        heading: 'Project Timeline',
-        icon: <IconCalendar />,
+      ...(showTimeline
+        ? [
+            {
+              heading: 'Project Timeline',
+              icon: <IconCalendar />,
         body: (() => {
           const statusLbl =
             pr.scheduleStatus === 'confirmed'
@@ -1396,10 +1512,14 @@ export function proposalDoc(
             </div>
           );
         })(),
-      },
-      {
-        heading: 'Proposed Budget',
-        icon: <IconWallet />,
+            } as DocSection,
+          ]
+        : []),
+      ...(showBudget
+        ? [
+            {
+              heading: 'Proposed Budget',
+              icon: <IconWallet />,
         body: (
           <div className="doc-stack">
             <Tiles
@@ -1516,10 +1636,14 @@ export function proposalDoc(
             </table>
           </div>
         ),
-      },
-      {
-        heading: 'Success Indicators / KPI',
-        icon: <IconChart />,
+            } as DocSection,
+          ]
+        : []),
+      ...(showKpi
+        ? [
+            {
+              heading: 'Success Indicators / KPI',
+              icon: <IconChart />,
         body: (() => {
           const groupMeta: { key: KpiGroup; label: string }[] = [
             { key: 'business', label: 'Business KPI' },
@@ -1621,9 +1745,11 @@ export function proposalDoc(
             </div>
           );
         })(),
-      },
-      ...storyboardSections(storyboards, media, tr),
-      ...(includeTeam ? [teamSection(c, pr.activities, tr, pr.facts, isFinalDoc ? [] : pr.unconfirmedPics)] : []),
+            } as DocSection,
+          ]
+        : []),
+      ...(showStoryboard ? storyboardSections(storyboards, media, tr) : []),
+      ...(includeTeam && showPic ? [teamSection(c, pr.activities, tr, pr.facts, isFinalDoc ? [] : pr.unconfirmedPics)] : []),
       {
         heading: tr('Risk Management & Approval Workflow', 'Manajemen Risiko & Alur Persetujuan'),
         icon: <IconFlag />,
@@ -1712,15 +1838,23 @@ export function progressDoc(
   const includeProposal = !!opts?.includeProposal;
   const media = opts?.media || {};
   const storyboards = opts?.storyboards || [];
+  const exportPlan = resolveDocumentExportPlan(p);
+  const vis = exportPlan.visibility;
+  const isSelfAuth = exportPlan.authorization.mode === 'self_authorized_no_formal_approval';
   const approvedVer = p.versions.find((v) => v.id === p.approvedVersionId) || p.versions[p.versions.length - 1];
   const approvedRec = [...p.approvals].reverse().find((a) => a.decision === 'Approved');
   const verLabel = approvedVer ? `v${approvedVer.version}` : tr('approved proposal', 'proposal yang disetujui');
   const appDate = approvedRec?.decisionDate ? fmtDate(approvedRec.decisionDate, lang) : fmtDate(p.createdAt, lang);
 
-  const openingText = tr(
-    `This document is the official progress report for "${p.name}", referencing the previously approved Project Proposal (${verLabel}, approved on ${appDate}) under ${p.department}. It summarizes execution progress, completed activities, budget utilization, challenges, and next steps for the period ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
-    `Dokumen ini merupakan laporan perkembangan resmi untuk proyek "${p.name}" yang mengacu pada Proposal Proyek sebelumnya (${verLabel}, disetujui pada ${appDate}) di departemen ${p.department}. Laporan ini merangkum progres pelaksanaan, aktivitas yang telah selesai, penggunaan anggaran, kendala, serta langkah selanjutnya pada periode ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
-  );
+  const openingText = isSelfAuth
+    ? tr(
+        `This document is the progress report for "${p.name}" under ${p.department}. Execution was self-authorized without formal management approval (${exportPlan.authorization.authorizedBy || p.owner}). It summarizes execution progress, completed activities, challenges, and next steps for the period ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
+        `Dokumen ini merupakan laporan perkembangan untuk proyek "${p.name}" di departemen ${p.department}. Eksekusi diotorisasi secara mandiri tanpa persetujuan manajemen formal (${exportPlan.authorization.authorizedBy || p.owner}). Laporan ini merangkum progres pelaksanaan, aktivitas yang telah selesai, kendala, serta langkah selanjutnya pada periode ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
+      )
+    : tr(
+        `This document is the official progress report for "${p.name}", referencing the previously approved Project Proposal (${verLabel}, approved on ${appDate}) under ${p.department}. It summarizes execution progress, completed activities, budget utilization, challenges, and next steps for the period ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
+        `Dokumen ini merupakan laporan perkembangan resmi untuk proyek "${p.name}" yang mengacu pada Proposal Proyek sebelumnya (${verLabel}, disetujui pada ${appDate}) di departemen ${p.department}. Laporan ini merangkum progres pelaksanaan, aktivitas yang telah selesai, penggunaan anggaran, kendala, serta langkah selanjutnya pada periode ${fmtDate(r.periodStart, lang)} – ${fmtDate(r.periodEnd, lang)}.`,
+      );
 
   const proposalSnap = approvedVer?.snapshot;
   const fullProposalSections: DocSection[] =
@@ -1742,7 +1876,7 @@ export function progressDoc(
       ['Department', p.department],
       ['Project Owner', p.owner],
       [tr('Project Health', 'Kondisi Proyek'), healthLabel(s.healthLevel, tr)],
-      [tr('Timeline Status', 'Status Jadwal'), timelineLabel(s.timeline, tr)],
+      ...(vis.timeline ? [[tr('Timeline Status', 'Status Jadwal'), timelineLabel(s.timeline, tr)] as [string, string]] : []),
     ],
     filename: `${includeProposal ? 'Proposal-and-Progress' : 'Progress'}-${slug(p.name)}-${r.periodEnd}`,
     sections: [
@@ -1819,9 +1953,11 @@ export function progressDoc(
           </div>
         ),
       },
-      {
-        heading: tr('Budget Report', 'Laporan Anggaran'),
-        icon: <IconWallet />,
+      ...(vis.budget
+        ? [
+            {
+              heading: tr('Budget Report', 'Laporan Anggaran'),
+              icon: <IconWallet />,
         body: (
           <div className="doc-stack">
             <Tiles
@@ -1860,8 +1996,10 @@ export function progressDoc(
             </table>
           </div>
         ),
-      },
-      teamSection(p, p.activities, tr),
+            } as DocSection,
+          ]
+        : []),
+      ...(vis.pic ? [teamSection(p, p.activities, tr)] : []),
     ],
   };
 }
@@ -1872,6 +2010,9 @@ export function finalDoc(
   lang: 'en' | 'id',
   opts?: { includeProposal?: boolean; media?: Record<string, { name: string; type: string; data: string }>; storyboards?: Storyboard[] },
 ): DocData {
+  const exportPlan = resolveDocumentExportPlan(p);
+  const vis = exportPlan.visibility;
+  const isSelfAuth = exportPlan.authorization.mode === 'self_authorized_no_formal_approval';
   const fb = finalBudget(p);
   const cats = categoryBreakdown(p);
   const ev = p.evaluation;
@@ -1909,10 +2050,15 @@ export function finalDoc(
       closureAnalysis.milestonesIncomplete ||
       p.overallProgress < 100);
 
-  const openingText = tr(
-    `This document is the final project report for "${p.name}", prepared as the closing evaluation of the previously approved Project Proposal (${verLabel}, approved on ${appDate}${appReviewer}) under ${p.department}. It compares approved targets and budgets against actual results achieved.`,
-    `Dokumen ini merupakan laporan akhir resmi untuk proyek "${p.name}" sebagai bentuk evaluasi penutup dari Proposal Proyek sebelumnya (${verLabel}, disetujui pada ${appDate}${appReviewer}) di departemen ${p.department}. Laporan ini membandingkan target dan anggaran yang disetujui dengan hasil aktual yang dicapai.`,
-  );
+  const openingText = isSelfAuth
+    ? tr(
+        `This document is the final project report for "${p.name}" under ${p.department}. Execution was self-authorized without formal management approval (${exportPlan.authorization.authorizedBy || p.owner}); no formal management approval record or approved budget was fabricated.`,
+        `Dokumen ini merupakan laporan akhir proyek untuk "${p.name}" di departemen ${p.department}. Eksekusi diotorisasi secara mandiri tanpa persetujuan manajemen formal (${exportPlan.authorization.authorizedBy || p.owner}); tidak ada catatan persetujuan manajemen maupun anggaran disetujui yang dibuat-buat.`,
+      )
+    : tr(
+        `This document is the final project report for "${p.name}", prepared as the closing evaluation of the previously approved Project Proposal (${verLabel}, approved on ${appDate}${appReviewer}) under ${p.department}. It compares approved targets and budgets against actual results achieved.`,
+        `Dokumen ini merupakan laporan akhir resmi untuk proyek "${p.name}" sebagai bentuk evaluasi penutup dari Proposal Proyek sebelumnya (${verLabel}, disetujui pada ${appDate}${appReviewer}) di departemen ${p.department}. Laporan ini membandingkan target dan anggaran yang disetujui dengan hasil aktual yang dicapai.`,
+      );
 
   const proposalSnap = approvedVer?.snapshot;
   const fullProposalSections: DocSection[] =
@@ -2010,8 +2156,10 @@ export function finalDoc(
             },
           ]
         : []),
-      {
-        heading: tr('KPI Achievement', 'Pencapaian KPI'),
+      ...(vis.kpi
+        ? [
+            {
+              heading: tr('KPI Achievement', 'Pencapaian KPI'),
         body: (
           <>
             {p.kpiTargets.length > 0 && (
@@ -2061,9 +2209,13 @@ export function finalDoc(
             </table>
           </>
         ),
-      },
-      {
-        heading: tr('Project Timeline & Execution', 'Jadwal & Pelaksanaan'),
+            } as DocSection,
+          ]
+        : []),
+      ...(vis.timeline
+        ? [
+            {
+              heading: tr('Project Timeline & Execution', 'Jadwal & Pelaksanaan'),
         body: (
           <>
             <Gantt
@@ -2113,9 +2265,13 @@ export function finalDoc(
             </table>
           </>
         ),
-      },
-      {
-        heading: tr('Final Budget Summary', 'Ringkasan Anggaran Akhir'),
+            } as DocSection,
+          ]
+        : []),
+      ...(vis.budget
+        ? [
+            {
+              heading: tr('Final Budget Summary', 'Ringkasan Anggaran Akhir'),
         body: (
           <>
             <Tiles
@@ -2179,9 +2335,13 @@ export function finalDoc(
             {p.finalBudgetNote && <p style={{ marginTop: 6 }}>{p.finalBudgetNote}</p>}
           </>
         ),
-      },
-      {
-        heading: tr('Project Evaluation', 'Evaluasi Proyek'),
+            } as DocSection,
+          ]
+        : []),
+      ...(vis.evaluation
+        ? [
+            {
+              heading: tr('Project Evaluation', 'Evaluasi Proyek'),
         body: (
           <>
             <p>
@@ -2228,7 +2388,9 @@ export function finalDoc(
             </p>
           </>
         ),
-      },
+            } as DocSection,
+          ]
+        : []),
       {
         heading: tr('Conclusion', 'Kesimpulan'),
         body: (
