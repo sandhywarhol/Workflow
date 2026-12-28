@@ -7102,8 +7102,14 @@ fieldset {
 .dossier-reader-grid {
   display: grid;
   grid-template-columns: clamp(195px, 22%, 245px) minmax(280px, 1fr) clamp(245px, 28%, 335px);
-  min-height: 540px;
-  max-height: 76vh;
+  grid-template-rows: minmax(0, 1fr);
+  height: min(76vh, calc(100vh - 220px));
+  min-height: 480px;
+  overflow: hidden;
+}
+
+.dossier-reader-grid > * {
+  min-height: 0;
 }
 
 .dossier-proposals-grid {
@@ -7127,7 +7133,10 @@ fieldset {
 @media (max-width: 1180px) {
   .dossier-reader-grid {
     grid-template-columns: 215px minmax(0, 1fr);
+    grid-template-rows: auto;
+    height: auto;
     max-height: none;
+    overflow: visible;
   }
   .dossier-reader-grid > aside[data-testid="dossier-citation-inspector"] {
     grid-column: 1 / -1;

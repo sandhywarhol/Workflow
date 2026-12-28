@@ -263,8 +263,10 @@ export const DocumentReaderPanel: React.FC<DocumentReaderPanelProps> = ({
         style={{
           display: 'grid',
           gridTemplateColumns: showRightPanel ? '260px minmax(0, 1fr) 320px' : '260px minmax(0, 1fr)',
-          minHeight: 560,
-          maxHeight: '76vh',
+          gridTemplateRows: 'minmax(0, 1fr)',
+          height: 'min(76vh, calc(100vh - 220px))',
+          minHeight: 480,
+          overflow: 'hidden',
         }}
       >
         {/* LEFT COLUMN: Document Library + Section Outline */}
@@ -275,6 +277,7 @@ export const DocumentReaderPanel: React.FC<DocumentReaderPanelProps> = ({
             background: COLORS.offWhite,
             display: 'flex',
             flexDirection: 'column',
+            minHeight: 0,
             overflow: 'hidden',
           }}
         >
@@ -393,6 +396,7 @@ export const DocumentReaderPanel: React.FC<DocumentReaderPanelProps> = ({
           style={{
             background: COLORS.paper,
             overflowY: 'auto',
+            minHeight: 0,
             padding: '22px 28px',
           }}
         >
@@ -698,6 +702,7 @@ export const DocumentReaderPanel: React.FC<DocumentReaderPanelProps> = ({
               background: COLORS.offWhite,
               display: 'flex',
               flexDirection: 'column',
+              minHeight: 0,
               overflow: 'hidden',
             }}
           >

@@ -237,8 +237,10 @@ export const ExtractedKnowledgeExplorer: React.FC<ExtractedKnowledgeExplorerProp
         style={{
           display: 'grid',
           gridTemplateColumns: '235px minmax(0, 1fr) 340px',
-          minHeight: 560,
-          maxHeight: '76vh',
+          gridTemplateRows: 'minmax(0, 1fr)',
+          height: 'min(76vh, calc(100vh - 220px))',
+          minHeight: 480,
+          overflow: 'hidden',
         }}
       >
         {/* LEFT SIDEBAR: 13 Categories */}
@@ -248,6 +250,7 @@ export const ExtractedKnowledgeExplorer: React.FC<ExtractedKnowledgeExplorerProp
             borderRight: `1px solid ${C.border}`,
             background: C.offWhite,
             overflowY: 'auto',
+            minHeight: 0,
             padding: 10,
           }}
         >
@@ -330,6 +333,7 @@ export const ExtractedKnowledgeExplorer: React.FC<ExtractedKnowledgeExplorerProp
           style={{
             background: C.paper,
             overflowY: 'auto',
+            minHeight: 0,
             padding: 16,
             display: 'flex',
             flexDirection: 'column',
@@ -445,6 +449,7 @@ export const ExtractedKnowledgeExplorer: React.FC<ExtractedKnowledgeExplorerProp
             borderLeft: `1px solid ${C.border}`,
             background: C.offWhite,
             overflowY: 'auto',
+            minHeight: 0,
             padding: 16,
           }}
         >
