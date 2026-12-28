@@ -11,16 +11,28 @@
  * NEVER modifies `/Applications/Creative Workflow.app` or production userData.
  */
 import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 const ROOT = process.cwd();
+const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const APP_VERSION = String(PKG.version || '1.0.0').trim();
+const ELECTRON_RUNTIME_VERSION = String(PKG.devDependencies?.electron || '').replace(/^[^0-9]*/, '') || 'unknown';
 const DIST_DIR = path.join(ROOT, 'dist');
 const ELECTRON_DIR = path.join(ROOT, 'electron');
+const TARGET_APP_NAME = process.env.RC_APP_NAME || 'Creative Workflow.app';
+const BASE_APP_BUNDLE = path.join(ROOT, 'build-mac', 'Creative Workflow.app');
+const TARGET_APP_BUNDLE = path.join(ROOT, 'build-mac', TARGET_APP_NAME);
+
+if (TARGET_APP_BUNDLE !== BASE_APP_BUNDLE) {
+  fs.rmSync(TARGET_APP_BUNDLE, { recursive: true, force: true });
+  fs.cpSync(BASE_APP_BUNDLE, TARGET_APP_BUNDLE, { recursive: true, verbatimSymlinks: true });
+}
+
+const INFO_PLIST_PATH = path.join(TARGET_APP_BUNDLE, 'Contents', 'Info.plist');
 const APP_RESOURCES_DIR = path.join(
-  ROOT,
-  'build-mac',
-  'Creative Workflow.app',
+  TARGET_APP_BUNDLE,
   'Contents',
   'Resources',
   'app',
@@ -102,4 +114,37 @@ const webIndexBundles = fs.readdirSync(path.join(TARGET_WEB_DIR, 'assets')).filt
 if (webIndexBundles.length !== 1 || webIndexBundles[0] !== mainJsName) {
   throw new Error(`Unexpected renderer bundles in web/assets: ${webIndexBundles.join(', ')}`);
 }
-console.log('Workspace macOS app packaged cleanly at build-mac/Creative Workflow.app');
+
+// 5. Phase G1: Sync deterministic application version (separate from Electron runtime version)
+const appPkgPath = path.join(APP_RESOURCES_DIR, 'package.json');
+fs.writeFileSync(
+  appPkgPath,
+  JSON.stringify({ name: PKG.name || 'creative-workflow', version: APP_VERSION, main: 'main.js' }, null, 2) + '\n',
+  'utf8',
+);
+
+execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :CFBundleShortVersionString ${APP_VERSION}`, INFO_PLIST_PATH]);
+execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :CFBundleVersion ${APP_VERSION}`, INFO_PLIST_PATH]);
+
+const releaseMetadata = {
+  appName: 'Creative Workflow',
+  displayName: 'Creative Workflow by Gressandhy',
+  bundleIdentifier: 'com.gressandhy.creativeworkflow',
+  appVersion: APP_VERSION,
+  electronRuntimeVersion: ELECTRON_RUNTIME_VERSION,
+  platform: 'darwin',
+  arch: 'arm64',
+  signing: 'adhoc',
+  rendererBundle: mainJsName,
+  checksums: Object.fromEntries(checks.map((c) => [c.label, sha256(c.dst)])),
+};
+fs.writeFileSync(
+  path.join(APP_RESOURCES_DIR, 'release-metadata.json'),
+  JSON.stringify(releaseMetadata, null, 2) + '\n',
+  'utf8',
+);
+
+// Re-apply ad-hoc signature so macOS bundle Info.plist seal stays valid
+execFileSync('codesign', ['--force', '--deep', '--sign', '-', TARGET_APP_BUNDLE], { stdio: 'pipe' });
+
+console.log(`Workspace macOS app packaged cleanly at build-mac/${TARGET_APP_NAME} (appVersion=${APP_VERSION}, electronRuntime=${ELECTRON_RUNTIME_VERSION})`);
