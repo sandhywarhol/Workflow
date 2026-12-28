@@ -20,6 +20,7 @@ import {
   validateAssessmentForWorkflow,
   validateProposalStepForWorkflow,
 } from '../workflow/adaptiveConfig';
+import { AgentProposalPanel } from '../components/AgentProposalPanel';
 
 const snapshotOf = (p: Project): Snapshot =>
   JSON.parse(
@@ -184,6 +185,11 @@ export function Assessment({ p, ro }: { p: Project; ro: boolean }) {
           </div>
         </Card>
       </fieldset>
+      <AgentProposalPanel
+        project={p}
+        components={['objectives', 'scope', 'kpi']}
+        ro={ro}
+      />
       <Alerts errors={errors} />
       {!ro && (
         <div>
@@ -965,6 +971,11 @@ export function ProposalBuilder({ p, ro }: { p: Project; ro: boolean }) {
           )}
         </Card>
       </fieldset>
+      <AgentProposalPanel
+        project={p}
+        components={['deliverables', 'budget', 'timeline', 'pic', 'resources']}
+        ro={ro}
+      />
       <Alerts errors={errors} />
       <div className="row between">
         <button className="btn ghost" disabled={step === 0} onClick={() => go(step - 1)}>

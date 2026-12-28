@@ -942,6 +942,76 @@ export interface ProjectWorkflowConfig {
   updatedAt: string;
 }
 
+/* ==================== AGENT PROPOSED ENGINE (PHASE F3B) ==================== */
+
+/** Strict allowlist of permitted authoritative targets for Agent Proposed application. */
+export type AllowedProposalTargetKey =
+  | 'project.description'
+  | 'assessment.background'
+  | 'assessment.problem'
+  | 'assessment.objective'
+  | 'assessment.audience'
+  | 'assessment.outcome'
+  | 'assessment.includedScope'
+  | 'assessment.excludedScope'
+  | 'assessment.kpis'
+  | 'proposal.approach'
+  | 'proposal.rationale'
+  | 'proposal.deliverables'
+  | 'proposal.activities'
+  | 'proposal.milestones'
+  | 'proposal.timeline'
+  | 'proposal.budget'
+  | 'proposal.creativeStrategy.creativeConcept'
+  | 'proposal.creativeStrategy.creativeDirection'
+  | 'proposal.creativeStrategy.contentStrategy'
+  | 'proposal.creativeStrategy.contentPillars'
+  | 'proposal.creativeStrategy.productionRequirements'
+  | 'evaluation.recommendations'
+  | 'finalReport.summary';
+
+export interface AgentProposalRecord {
+  id: string;
+  companyId?: string;
+  projectId: string;
+  targetComponent: WorkflowComponentKey;
+  targetKey: AllowedProposalTargetKey;
+  /** Enforced canonical display label — NEVER 'AI Proposed', 'AI Generated', or 'AI Suggestion' */
+  label: 'Agent Proposed';
+  originAction: string;
+  proposedValue: unknown;
+  rationale: string;
+  assumptions: string[];
+  missingInfo: string[];
+  uncertaintyNote?: string;
+  sourceReferences: string[];
+  modelProvenance?: {
+    provider: 'gemini' | 'deterministic_fallback';
+    model?: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+  lifecycle: AgentProposalLifecycle;
+  appliedValue?: unknown;
+  appliedAt?: string;
+  appliedBy?: string;
+  supersededByProposalId?: string;
+}
+
+export interface AgentProposalProvenanceRecord {
+  id: string;
+  proposalId: string;
+  origin: 'agent_proposed';
+  targetComponent: WorkflowComponentKey;
+  targetKey: AllowedProposalTargetKey;
+  originalProposedValue: unknown;
+  appliedValue: unknown;
+  wasEdited: boolean;
+  actor: string;
+  appliedAt: string;
+  assumptions: string[];
+}
+
 export interface Project extends ProjectCore {
   id: string;
   createdAt: string;
@@ -1000,6 +1070,10 @@ export interface Project extends ProjectCore {
   aiMeta?: Record<string, AiSectionMeta>;
   /** Optional project-level adaptive workflow configuration (Phase F1; legacy projects resolve virtually to standard_full) */
   workflowConfig?: ProjectWorkflowConfig;
+  /** Separate non-authoritative Agent Proposed drafts & lifecycle history (Phase F3B) */
+  agentProposals?: AgentProposalRecord[];
+  /** Provenance audit records retained after an Agent Proposed draft is accepted or edited & applied */
+  agentProposalProvenance?: AgentProposalProvenanceRecord[];
   /** Traceable Knowledge Library references & classification metadata used when drafting/updating */
   knowledgeRefs?: KnowledgeCitation[];
   knowledgeQueryMeta?: {
