@@ -890,6 +890,55 @@ export function validateProjectClosureForWorkflow(
   return e;
 }
 
+/**
+ * Phase H1-01 — Adaptive Draft Proposal Preview Eligibility
+ *
+ * Uses the resolved workflow configuration (never hardcoded profile names):
+ * - Always allows preview when `proposal.completed` or a saved version exists.
+ * - Otherwise allows Draft Preview whenever all genuinely `required` planning components
+ *   are either populated (`completed`) or explicitly marked `pending` (optional & N/A never block).
+ * - Never treats Draft Preview as Final Approval.
+ */
+export function canPreviewProposalDraft(project: Project): {
+  allowed: boolean;
+  mode: 'finalized' | 'versioned' | 'draft_preview' | 'blocked';
+  missingRequiredComponents: WorkflowComponentKey[];
+} {
+  if (!project.name?.trim()) {
+    return { allowed: false, mode: 'blocked', missingRequiredComponents: [] };
+  }
+  const hasVersions = (project.versions?.length || 0) > 0;
+  const isFinalized = project.proposal?.finalApproval?.status === 'final';
+  if (isFinalized) {
+    return { allowed: true, mode: 'finalized', missingRequiredComponents: [] };
+  }
+  if (project.proposal?.completed || hasVersions) {
+    return { allowed: true, mode: hasVersions ? 'versioned' : 'draft_preview', missingRequiredComponents: [] };
+  }
+
+  const planningComponents: WorkflowComponentKey[] = [
+    'objectives',
+    'scope',
+    'deliverables',
+    'budget',
+    'kpi',
+    'timeline',
+  ];
+  const missingRequiredComponents: WorkflowComponentKey[] = [];
+  for (const comp of planningComponents) {
+    if (!isComponentRequired(project, comp)) continue;
+    const status = getComponentInfoStatus(project, comp);
+    if (status === 'empty') {
+      missingRequiredComponents.push(comp);
+    }
+  }
+
+  if (missingRequiredComponents.length > 0) {
+    return { allowed: false, mode: 'blocked', missingRequiredComponents };
+  }
+  return { allowed: true, mode: 'draft_preview', missingRequiredComponents: [] };
+}
+
 /* ==================== PHASE F3A — WORKFLOW CONFIGURATION UI ENGINE ==================== */
 
 export interface WorkflowComponentDisplayMeta {

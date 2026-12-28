@@ -17,7 +17,10 @@ import { buildVerifyResolveState } from '../ai/verifyResolve/verifyResolveEngine
 import { VerifyResolveModal } from '../ai/verifyResolve/VerifyResolveModal';
 import { CostType } from '../types';
 import {
+  WORKFLOW_COMPONENT_METADATA,
+  canPreviewProposalDraft,
   isComponentApplicable,
+  isComponentRequired,
   validateAssessmentForWorkflow,
   validateProposalStepForWorkflow,
 } from '../workflow/adaptiveConfig';
@@ -58,6 +61,9 @@ export function Assessment({ p, ro }: { p: Project; ro: boolean }) {
   const [errors, setErrors] = useState<string[]>([]);
   const a = p.assessment;
   const A = (x: Partial<AssessmentT>) => patch((d) => void Object.assign(d.assessment, x));
+  const reqObjectives = isComponentRequired(p, 'objectives');
+  const reqScope = isComponentRequired(p, 'scope');
+  const reqKpi = isComponentRequired(p, 'kpi');
 
   const save = () => {
     const e = validateAssessmentForWorkflow(p, tr);
@@ -80,35 +86,42 @@ export function Assessment({ p, ro }: { p: Project; ro: boolean }) {
       <fieldset disabled={ro} className="stack">
         <Card title={tr('Context', 'Konteks')} desc={tr('Why this project exists.', 'Mengapa proyek ini ada.')}>
           <div className="stack">
-            <Field label={tr('Business Background', 'Latar Belakang Bisnis')} required>
+            <Field label={tr('Business Background', 'Latar Belakang Bisnis')} required={reqObjectives}>
               <TextArea value={a.background} onChange={(v) => A({ background: v })} aiContext="business_background" />
             </Field>
-            <Field label={tr('Problem / Opportunity', 'Masalah / Peluang')} required>
+            <Field label={tr('Problem / Opportunity', 'Masalah / Peluang')} required={reqObjectives}>
               <TextArea value={a.problem} onChange={(v) => A({ problem: v })} aiContext="problem_opportunity" />
             </Field>
           </div>
         </Card>
         <Card title={tr('Objective & Outcome', 'Tujuan & Hasil')} desc={tr('Objective = the change you want to achieve.', 'Objective = perubahan atau hasil yang ingin dicapai.')}>
           <div className="stack">
-            <Field label={tr('Project Objective', 'Tujuan Proyek')} required>
+            <Field label={tr('Project Objective', 'Tujuan Proyek')} required={reqObjectives}>
               <TextArea value={a.objective} onChange={(v) => A({ objective: v })} aiContext="project_objective" />
             </Field>
             <div className="grid g2">
-              <Field label={tr('Target Audience', 'Target Audiens')} required>
+              <Field label={tr('Target Audience', 'Target Audiens')} required={reqObjectives}>
                 <TextArea rows={3} value={a.audience} onChange={(v) => A({ audience: v })} aiContext="target_audience" />
               </Field>
-              <Field label={tr('Expected Outcome', 'Hasil yang Diharapkan')} required>
+              <Field label={tr('Expected Outcome', 'Hasil yang Diharapkan')} required={reqObjectives}>
                 <TextArea rows={3} value={a.outcome} onChange={(v) => A({ outcome: v })} aiContext="expected_outcome" />
               </Field>
             </div>
           </div>
         </Card>
-        <Card title={tr('Success Indicators / KPI', 'Indikator Keberhasilan / KPI')} desc={tr('KPI measures success. Target is the expected value. At least one KPI is required.', 'KPI mengukur keberhasilan. Target adalah nilai yang diharapkan. Minimal satu KPI.')}>
+        <Card
+          title={tr('Success Indicators / KPI', 'Indikator Keberhasilan / KPI')}
+          desc={
+            reqKpi
+              ? tr('KPI measures success. Target is the expected value. At least one KPI is required.', 'KPI mengukur keberhasilan. Target adalah nilai yang diharapkan. Minimal satu KPI wajib diisi.')
+              : tr('KPI measures success. Optional or Not Applicable per your active workflow settings.', 'KPI mengukur keberhasilan. Opsional atau Tidak Berlaku sesuai pengaturan workflow aktif.')
+          }
+        >
           <KpiEditor kpis={a.kpis} onChange={(k) => A({ kpis: k })} />
         </Card>
         <Card title={tr('Project Scope', 'Lingkup Proyek')}>
           <div className="grid g2">
-            <Field label="Included Scope" required>
+            <Field label="Included Scope" required={reqScope}>
               <TextArea value={a.includedScope} onChange={(v) => A({ includedScope: v })} aiContext="project_scope" />
             </Field>
             <Field label="Excluded Scope">
@@ -1017,11 +1030,23 @@ export function ProposalPreview({ p }: { p: Project }) {
   const [vrOpen, setVrOpen] = useState(false);
   const v = p.versions.find((x) => x.id === sel);
 
-  if (!p.proposal.completed && !latest)
+  const previewCheck = canPreviewProposalDraft(p);
+
+  if (!previewCheck.allowed) {
+    const missingNames = previewCheck.missingRequiredComponents
+      .map((c) => WORKFLOW_COMPONENT_METADATA[c].label[lang])
+      .join(', ');
     return (
       <Empty
-        title={tr('Proposal not finished yet', 'Proposal belum selesai disusun')}
-        desc={tr('Complete all six steps in the Proposal Builder to preview it.', 'Selesaikan keenam langkah di Proposal Builder untuk melihat preview.')}
+        title={tr('Required proposal information incomplete', 'Informasi wajib proposal belum lengkap')}
+        desc={
+          missingNames
+            ? tr(
+                `Complete or mark Pending for required component(s) before previewing: ${missingNames}.`,
+                `Lengkapi atau tandai Pending untuk komponen wajib berikut sebelum preview: ${missingNames}.`,
+              )
+            : tr('Add a project name and required details in Proposal Builder to preview.', 'Lengkapi nama proyek dan informasi wajib di Proposal Builder untuk melihat preview.')
+        }
         action={
           <Link className="btn" to={`/planning/${p.id}/proposal`}>
             {tr('Open Proposal Builder', 'Buka Proposal Builder')}
@@ -1029,6 +1054,7 @@ export function ProposalPreview({ p }: { p: Project }) {
         }
       />
     );
+  }
 
   const snap = v ? v.snapshot : snapshotOf(p);
   const linkedStoryboards = (state.storyboards || []).filter((sb) => sb.projectId === p.id);
@@ -1222,6 +1248,11 @@ export function ProposalPreview({ p }: { p: Project }) {
               />
             </div>
             {p.approvedVersionId === sel && <Badge tone="teal">{tr('Approved reference', 'Referensi resmi')}</Badge>}
+            {previewCheck.mode === 'finalized' ? (
+              <Badge tone="teal">{tr('Finalized Proposal Preview', 'Preview Proposal Final')}</Badge>
+            ) : (
+              <Badge tone="mustard">{tr('Draft Preview', 'Preview Draf')}</Badge>
+            )}
           </div>
           <div className="row gap wrap">
             {canStartRevision && (

@@ -66,6 +66,20 @@ interface AgentProposalPanelProps {
   title?: string;
 }
 
+export function formatProposalProvenanceLabel(
+  provenance?: AgentProposalRecord['modelProvenance'],
+): string {
+  if (!provenance?.provider) return 'Unknown Source';
+  if (provenance.provider === 'gemini') {
+    const m = provenance.model?.trim();
+    if (!m || /gemini-2\.5-flash/i.test(m)) return 'Gemini 2.5 Flash';
+    return m;
+  }
+  if (provenance.provider === 'deterministic_fallback') return 'Offline Fallback';
+  if (provenance.provider === 'ollama') return provenance.model?.trim() || 'Ollama';
+  return 'Unknown Source';
+}
+
 function lifecycleBadge(
   lifecycle: AgentProposalRecord['lifecycle'],
   tr: (en: string, id: string) => string,
@@ -449,6 +463,21 @@ export function AgentProposalPanel({
                         {getCompLabel(prop.targetComponent, lang)}
                       </b>
                       <Badge tone={badge.tone}>{badge.label}</Badge>
+                      <span
+                        data-testid="agent-proposal-provenance"
+                        style={{
+                          display: 'inline-block',
+                          padding: '2px 7px',
+                          borderRadius: 999,
+                          background: prop.modelProvenance?.provider === 'gemini' ? '#eef2ff' : '#f1f5f9',
+                          color: prop.modelProvenance?.provider === 'gemini' ? '#1e3a5f' : '#475569',
+                          border: '1px solid rgba(15, 23, 42, 0.10)',
+                          fontSize: 10.5,
+                          fontWeight: 500,
+                        }}
+                      >
+                        {formatProposalProvenanceLabel(prop.modelProvenance)}
+                      </span>
                     </div>
                     <span style={{ fontSize: 11.5, color: 'var(--ink-3, #6e6c66)' }}>
                       {fmtDate(prop.createdAt, lang)} · {prop.targetKey}
