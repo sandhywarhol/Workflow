@@ -31,6 +31,14 @@ import {
   resolveProjectWorkflowConfig,
   type WorkflowSettingsDraft,
 } from '../workflow/adaptiveConfig';
+import {
+  evaluateApprovalGovernance,
+  removeManualGovernanceLock,
+  setAssignerApprovalMandate,
+  setManualGovernanceLock,
+} from '../workflow/governanceEngine';
+import { loadCompanyKnowledgeState } from '../ai/companyKnowledge/storage';
+import type { CompanyKnowledgeState } from '../ai/companyKnowledge/types';
 
 const PROFILES_ORDER: WorkflowProfileId[] = [
   'flexible',
@@ -52,8 +60,50 @@ export function ProjectWorkflowSettingsModal({
   const toast = useToast();
 
   const resolved = useMemo(() => resolveProjectWorkflowConfig(project), [project]);
+  const [ckState, setCkState] = useState<CompanyKnowledgeState | null>(null);
   const [draft, setDraft] = useState<WorkflowSettingsDraft>(() => createWorkflowSettingsDraft(project));
   const [errors, setErrors] = useState<string[]>([]);
+  const [manualLockReason, setManualLockReason] = useState('');
+  const [manualLockRef, setManualLockRef] = useState('');
+  const [unlockReason, setUnlockReason] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    void loadCompanyKnowledgeState().then((st) => {
+      if (alive) setCkState(st);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const govEval = useMemo(
+    () => evaluateApprovalGovernance(project, ckState),
+    [project, ckState],
+  );
+
+  // Sync external live governance lock onto draft approval row so UI disables weakening immediately
+  useEffect(() => {
+    if (!govEval.isGovernanceLocked) return;
+    const primaryReason = govEval.triggers[0]?.reason;
+    setDraft((prev) => {
+      if (prev.components.approval.governanceLocked && prev.components.approval.requirement === 'required') {
+        return prev;
+      }
+      return {
+        ...prev,
+        components: {
+          ...prev.components,
+          approval: {
+            ...prev.components.approval,
+            requirement: 'required',
+            governanceLocked: true,
+            governanceLockReason: primaryReason || prev.components.approval.governanceLockReason,
+          },
+        },
+      };
+    });
+  }, [govEval.isGovernanceLocked, govEval.triggers]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -124,7 +174,11 @@ export function ProjectWorkflowSettingsModal({
 
   const handleSave = () => {
     const actor = project.owner?.trim() || 'User';
-    const compiled = commitWorkflowSettingsDraft(project, draft, { actor });
+    const compiled = commitWorkflowSettingsDraft(project, draft, {
+      actor,
+      externalApprovalLocked: govEval.isGovernanceLocked,
+      externalApprovalLockReason: govEval.triggers[0]?.reason,
+    });
     if (!compiled.ok) {
       setErrors(compiled.errors);
       return;
@@ -154,9 +208,77 @@ export function ProjectWorkflowSettingsModal({
   };
 
   const handleCancel = () => {
-    setDraft(createWorkflowSettingsDraft(project));
+    setDraft(
+      createWorkflowSettingsDraft(project, {
+        locked: govEval.isGovernanceLocked,
+        reason: govEval.triggers[0]?.reason,
+      }),
+    );
     setErrors([]);
     onClose();
+  };
+
+  const handleToggleAssignerMandate = (nextRequired: boolean) => {
+    const actor = project.assignedBy?.trim() || project.owner?.trim() || 'User';
+    const res = setAssignerApprovalMandate(project, nextRequired, {
+      actorCtx: { actor, role: 'assigner' },
+      reason: nextRequired
+        ? 'Explicit assigner approval mandate activated in Workflow Settings.'
+        : 'Explicit assigner approval mandate cleared in Workflow Settings.',
+    });
+    if (!res.ok) {
+      setErrors([res.error]);
+      return;
+    }
+    update((d) => {
+      const target = d.projects.find((x) => x.id === project.id);
+      if (target) target.workflowConfig = res.config;
+    });
+    toast(
+      nextRequired
+        ? tr('Assigner approval mandate activated', 'Mandat persetujuan pemberi tugas diaktifkan')
+        : tr('Assigner approval mandate cleared', 'Mandat persetujuan pemberi tugas dinonaktifkan'),
+    );
+  };
+
+  const handleApplyManualLock = () => {
+    const actor = project.owner?.trim() || 'Manager';
+    const res = setManualGovernanceLock(project, {
+      actorCtx: { actor, role: 'manager' },
+      reason: manualLockReason,
+      referenceNote: manualLockRef,
+    });
+    if (!res.ok) {
+      setErrors([res.error]);
+      return;
+    }
+    update((d) => {
+      const target = d.projects.find((x) => x.id === project.id);
+      if (target) target.workflowConfig = res.config;
+    });
+    setManualLockReason('');
+    setManualLockRef('');
+    setErrors([]);
+    toast(tr('Manual governance lock activated', 'Kunci governance manual diaktifkan'));
+  };
+
+  const handleRemoveManualLock = () => {
+    const actor = project.owner?.trim() || 'Manager';
+    const res = removeManualGovernanceLock(project, {
+      actorCtx: { actor, role: 'manager' },
+      reason: unlockReason,
+    });
+    if (!res.ok) {
+      setErrors([res.error]);
+      return;
+    }
+    update((d) => {
+      const target = d.projects.find((x) => x.id === project.id);
+      if (target) target.workflowConfig = res.config;
+    });
+    setUnlockReason('');
+    setErrors([]);
+    toast(tr('Manual governance lock removed', 'Kunci governance manual dilepas'));
   };
 
   const reqButtonStyle = (active: boolean, tone: WorkflowRequirement, disabled: boolean) => {
@@ -311,6 +433,127 @@ export function ProjectWorkflowSettingsModal({
         {/* Scrollable Body */}
         <div style={{ flex: 1, overflowY: 'auto', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 18 }}>
           {errors.length > 0 && <Alerts errors={errors} />}
+
+          {/* Phase F4 — Approval Governance & Authorization Card */}
+          <div
+            style={{
+              background: '#ffffff',
+              border: govEval.isGovernanceLocked ? '1px solid #1e3a5f' : '1px solid rgba(15, 23, 42, 0.08)',
+              borderRadius: 14,
+              padding: '14px 16px',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <h3 style={{ fontSize: 14, color: '#1d1d1f' }}>
+                  {tr('Approval Governance Status', 'Status Governance Persetujuan')}
+                </h3>
+                <p className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                  {govEval.summary[lang]}
+                </p>
+              </div>
+              <span
+                style={{
+                  padding: '3px 10px',
+                  borderRadius: 999,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  background: govEval.isGovernanceLocked
+                    ? '#1e3a5f'
+                    : govEval.effectiveApprovalRequirement === 'required'
+                      ? '#334155'
+                      : '#f1f5f9',
+                  color:
+                    govEval.isGovernanceLocked || govEval.effectiveApprovalRequirement === 'required'
+                      ? '#ffffff'
+                      : '#334155',
+                }}
+              >
+                {govEval.isGovernanceLocked
+                  ? tr('Governance Locked', 'Terkunci Governance')
+                  : govEval.effectiveApprovalRequirement === 'required'
+                    ? tr('Required Approval', 'Persetujuan Wajib')
+                    : govEval.effectiveApprovalRequirement === 'optional'
+                      ? tr('Optional Approval', 'Persetujuan Opsional')
+                      : tr('Approval Not Applicable', 'Persetujuan Tidak Berlaku')}
+              </span>
+            </div>
+
+            {govEval.triggers.length > 0 && (
+              <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {govEval.triggers.map((t, idx) => (
+                  <div
+                    key={`${t.sourceType}-${t.recordId || idx}`}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: '#f8fafc',
+                      border: '1px solid rgba(30, 58, 95, 0.18)',
+                      fontSize: 12,
+                      color: '#1e293b',
+                    }}
+                  >
+                    <div>
+                      <b>{t.recordTitle}</b> · <span style={{ color: '#475569' }}>{t.verificationStatus}</span>
+                      {t.effectiveDate ? ` · ${tr('Effective', 'Berlaku')}: ${t.effectiveDate}` : ''}
+                      {t.scope ? ` · ${tr('Scope', 'Lingkup')}: ${t.scope}` : ''}
+                    </div>
+                    <div style={{ color: '#475569', marginTop: 2 }}>{t.reason}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Condition C & D Controls */}
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid rgba(15, 23, 42, 0.08)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(project.workflowConfig?.assignerRequiresApproval)}
+                  onChange={(e) => handleToggleAssignerMandate(e.target.checked)}
+                />
+                <span>
+                  <b>{tr('Explicit Assigner Mandate', 'Mandat Eksplisit Pemberi Tugas')}:</b>{' '}
+                  {tr('Require formal approval for this project (never inferred from Assigned origin alone).', 'Wajibkan persetujuan formal untuk proyek ini (tidak disimpulkan otomatis dari status Ditugaskan).')}
+                </span>
+              </label>
+
+              {project.workflowConfig?.components?.approval?.governanceLocked ? (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 200, fontSize: 12 }}
+                    placeholder={tr('Reason for removing manual management lock…', 'Alasan melepas kunci governance manual…')}
+                    value={unlockReason}
+                    onChange={(e) => setUnlockReason(e.target.value)}
+                  />
+                  <button type="button" className="btn ghost sm" onClick={handleRemoveManualLock}>
+                    {tr('Remove Manual Lock', 'Lepas Kunci Manual')}
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 180, fontSize: 12 }}
+                    placeholder={tr('Manual management lock reason…', 'Alasan kunci governance manual…')}
+                    value={manualLockReason}
+                    onChange={(e) => setManualLockReason(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    style={{ width: 170, fontSize: 12 }}
+                    placeholder={tr('Ref / memo (optional)', 'Referensi / memo (opsional)')}
+                    value={manualLockRef}
+                    onChange={(e) => setManualLockRef(e.target.value)}
+                  />
+                  <button type="button" className="btn ghost sm" onClick={handleApplyManualLock}>
+                    {tr('Lock Approval (Manager)', 'Kunci Persetujuan (Manajer)')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* Profile Selection Section */}
           <div

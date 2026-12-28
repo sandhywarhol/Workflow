@@ -894,6 +894,14 @@ export interface WorkflowGovernanceEvidenceRef {
   companyId: string;
   recordId?: string;
   recordTitle?: string;
+  verificationStatus?: string;
+  effectiveDate?: string;
+  validFrom?: string;
+  validTo?: string;
+  scope?: string;
+  thresholdAmount?: number;
+  currency?: string;
+  referenceNote?: string;
 }
 
 export interface WorkflowComponentPolicy {
@@ -916,7 +924,10 @@ export interface WorkflowConfigAuditEvent {
     | 'profile_change'
     | 'component_requirement_change'
     | 'pending_marked'
-    | 'execution_without_formal_approval';
+    | 'execution_without_formal_approval'
+    | 'manual_governance_lock'
+    | 'manual_governance_unlock'
+    | 'assigner_mandate_change';
   component?: WorkflowComponentKey;
   previousValue?: string;
   nextValue?: string;

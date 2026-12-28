@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { Assessment as AssessmentT, Decision, PlanActivity, Project, Proposal, Snapshot } from '../types';
 import { uid, useDocT, usePatch, useStore, useT, useWorkspace } from '../store';
@@ -21,6 +22,12 @@ import {
   validateProposalStepForWorkflow,
 } from '../workflow/adaptiveConfig';
 import { AgentProposalPanel } from '../components/AgentProposalPanel';
+import {
+  evaluateApprovalGovernance,
+  startExecutionWithoutFormalApproval,
+} from '../workflow/governanceEngine';
+import { loadCompanyKnowledgeState } from '../ai/companyKnowledge/storage';
+import type { CompanyKnowledgeState } from '../ai/companyKnowledge/types';
 
 const snapshotOf = (p: Project): Snapshot =>
   JSON.parse(
@@ -1420,6 +1427,46 @@ export function Approval({ p }: { p: Project }) {
   const ver = pending && p.versions.find((v) => v.id === pending.versionId);
   const proposed = ver ? proposalTotal(ver.snapshot.proposal) : 0;
 
+  // Phase F4 — Live Governance Evaluation & Self-Authorization Need Confirmation State
+  const [ckState, setCkState] = useState<CompanyKnowledgeState | null>(null);
+  const [selfAuthOpen, setSelfAuthOpen] = useState(false);
+  const [selfAuthReason, setSelfAuthReason] = useState('');
+  const [selfAuthConfirmed, setSelfAuthConfirmed] = useState(false);
+  const [selfAuthError, setSelfAuthError] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    void loadCompanyKnowledgeState().then((st) => {
+      if (alive) setCkState(st);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const govEval = useMemo(() => evaluateApprovalGovernance(p, ckState), [p, ckState]);
+
+  const handleConfirmSelfAuth = () => {
+    const actor = p.owner?.trim() || 'User';
+    const res = startExecutionWithoutFormalApproval(p, ckState, {
+      actorCtx: { actor, role: 'owner' },
+      reason: selfAuthReason,
+      confirmed: selfAuthConfirmed,
+    });
+    if (!res.ok) {
+      setSelfAuthError(res.error);
+      return;
+    }
+    patch((d) => {
+      Object.assign(d, res.project);
+    });
+    setSelfAuthOpen(false);
+    setSelfAuthReason('');
+    setSelfAuthConfirmed(false);
+    setSelfAuthError('');
+    toast(tr('Execution started without formal approval (self-authorized)', 'Eksekusi dimulai tanpa persetujuan formal (otorisasi mandiri)'));
+  };
+
   const record = () => {
     if (!pending || !ver) return;
     const e: string[] = [];
@@ -1487,6 +1534,158 @@ export function Approval({ p }: { p: Project }) {
 
   return (
     <div className="stack" style={{ maxWidth: 960, gap: 18 }}>
+      <Card
+        title={tr('Organizational Governance & Approval Status', 'Status Governance & Persetujuan')}
+        actions={
+          <Badge
+            tone={
+              govEval.isGovernanceLocked
+                ? 'teal'
+                : govEval.effectiveApprovalRequirement === 'required'
+                  ? 'mustard'
+                  : 'grey'
+            }
+          >
+            {govEval.isGovernanceLocked
+              ? tr('Governance Locked', 'Terkunci Governance')
+              : govEval.effectiveApprovalRequirement === 'required'
+                ? tr('Required', 'Wajib')
+                : govEval.effectiveApprovalRequirement === 'optional'
+                  ? tr('Optional', 'Opsional')
+                  : tr('Not Applicable', 'Tidak Berlaku')}
+          </Badge>
+        }
+      >
+        <p className="muted" style={{ marginBottom: govEval.triggers.length ? 10 : 0 }}>
+          {govEval.summary[lang]}
+        </p>
+        {govEval.triggers.length > 0 && (
+          <div className="stack" style={{ gap: 6, marginBottom: 10 }}>
+            {govEval.triggers.map((t, idx) => (
+              <div
+                key={`${t.sourceType}-${t.recordId || idx}`}
+                className="subcard"
+                style={{ padding: '8px 12px', fontSize: 12.5, borderLeft: '3px solid #1e3a5f' }}
+              >
+                <div>
+                  <b>{t.recordTitle}</b> · {t.verificationStatus}
+                  {t.effectiveDate ? ` · ${tr('Effective', 'Berlaku')}: ${t.effectiveDate}` : ''}
+                  {t.scope ? ` · ${tr('Scope', 'Lingkup')}: ${t.scope}` : ''}
+                </div>
+                <div className="muted" style={{ marginTop: 2 }}>{t.reason}</div>
+              </div>
+            ))}
+          </div>
+        )}
+        {p.workflowConfig?.executionAuthorization?.mode === 'self_authorized_no_formal_approval' && (
+          <Alerts
+            tone="mustard"
+            errors={[
+              tr(
+                `Self-Authorized Execution (No Formal Management Approval) — authorized by ${p.workflowConfig.executionAuthorization.authorizedBy} on ${fmtDate(p.workflowConfig.executionAuthorization.authorizedAt, lang)}. Reason: ${p.workflowConfig.executionAuthorization.reason || '—'}`,
+                `Eksekusi Otorisasi Mandiri (Tanpa Persetujuan Manajemen Formal) — diotorisasi oleh ${p.workflowConfig.executionAuthorization.authorizedBy} pada ${fmtDate(p.workflowConfig.executionAuthorization.authorizedAt, lang)}. Alasan: ${p.workflowConfig.executionAuthorization.reason || '—'}`,
+              ),
+            ]}
+          />
+        )}
+        {govEval.canStartExecutionWithoutFormalApproval && (
+          <div style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setSelfAuthError('');
+                setSelfAuthConfirmed(false);
+                setSelfAuthOpen(true);
+              }}
+            >
+              {tr('Start Execution Without Formal Approval', 'Mulai Eksekusi Tanpa Persetujuan Formal')}
+            </button>
+          </div>
+        )}
+      </Card>
+
+      {selfAuthOpen &&
+        createPortal(
+          <div
+            className="modal-backdrop no-print"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 220,
+              background: 'rgba(15, 23, 42, 0.48)',
+              backdropFilter: 'blur(6px)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 18,
+            }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSelfAuthOpen(false);
+            }}
+          >
+            <div className="card" style={{ width: 'min(560px, 95vw)', padding: 20, background: '#ffffff' }}>
+              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase', color: '#92400e' }}>
+                {tr('Need Confirmation', 'Need Confirmation')}
+              </div>
+              <h3 style={{ marginTop: 4 }}>
+                {tr('Start Execution Without Formal Approval', 'Mulai Eksekusi Tanpa Persetujuan Formal')}
+              </h3>
+              <div className="stack" style={{ gap: 8, marginTop: 10, fontSize: 13 }}>
+                <p className="muted">
+                  {tr(
+                    'Formal management approval is NOT being obtained. No approved version, approved budget, or management approval record will be created.',
+                    'Persetujuan manajemen formal TIDAK diperoleh. Tidak ada versi disetujui, anggaran disetujui, atau catatan persetujuan manajemen yang akan dibuat.',
+                  )}
+                </p>
+                <div className="subcard" style={{ padding: '8px 12px', fontSize: 12.5 }}>
+                  <div><b>{tr('Project', 'Proyek')}:</b> {p.name}</div>
+                  <div><b>{tr('Actor', 'Pelaku')}:</b> {p.owner?.trim() || 'User'}</div>
+                  <div>
+                    <b>{tr('Why Permitted', 'Alasan Diizinkan')}:</b>{' '}
+                    {tr('Approval is set to Not Applicable and no company governance lock applies.', 'Persetujuan diatur Tidak Berlaku dan tidak ada kunci governance perusahaan yang aktif.')}
+                  </div>
+                </div>
+                <Field label={tr('Reason for self-authorized execution', 'Alasan memulai eksekusi tanpa persetujuan formal')} required>
+                  <TextArea
+                    rows={2}
+                    value={selfAuthReason}
+                    onChange={(v) => {
+                      setSelfAuthReason(v);
+                      setSelfAuthError('');
+                    }}
+                  />
+                </Field>
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={selfAuthConfirmed}
+                    onChange={(e) => {
+                      setSelfAuthConfirmed(e.target.checked);
+                      setSelfAuthError('');
+                    }}
+                  />
+                  <span>
+                    {tr(
+                      'I confirm that I am starting execution without formal management approval and understand this action will be recorded permanently in the audit log.',
+                      'Saya mengonfirmasi memulai eksekusi tanpa persetujuan manajemen formal dan memahami tindakan ini akan dicatat permanen di log audit.',
+                    )}
+                  </span>
+                </label>
+                {selfAuthError && <Alerts errors={[selfAuthError]} />}
+                <div className="row gap" style={{ justifyContent: 'flex-end', marginTop: 6 }}>
+                  <button type="button" className="btn ghost" onClick={() => setSelfAuthOpen(false)}>
+                    {tr('Cancel', 'Batal')}
+                  </button>
+                  <button type="button" className="btn" onClick={handleConfirmSelfAuth}>
+                    {tr('Confirm & Start Execution', 'Konfirmasi & Mulai Eksekusi')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
       <Card title={tr('How approval works', 'Cara kerja approval')}>
         <p className="muted">
           {tr(

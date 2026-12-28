@@ -829,9 +829,30 @@ export function validateProposalStepForWorkflow(project: Project, step: number, 
 export function canAccessProjectPhase(
   project: Project,
   phase: 'planning' | 'monitoring' | 'reports',
+  opts?: { governanceLocked?: boolean },
 ): boolean {
   if (phase === 'planning') return true;
   if (Boolean(project.approvedVersionId)) return true;
+
+  const isLocked =
+    Boolean(opts?.governanceLocked) ||
+    Boolean(project.workflowConfig?.components?.approval?.governanceLocked) ||
+    project.workflowConfig?.assignerRequiresApproval === true;
+
+  // Phase F4: Explicit self-authorization unlocks Monitoring/Reports when not governance-locked
+  if (
+    !isLocked &&
+    project.workflowConfig?.executionAuthorization?.mode === 'self_authorized_no_formal_approval'
+  ) {
+    if (phase === 'monitoring') return isComponentApplicable(project, 'monitoring');
+    return (
+      isComponentApplicable(project, 'reporting') ||
+      isComponentApplicable(project, 'evaluation') ||
+      isComponentApplicable(project, 'closure')
+    );
+  }
+
+  if (isLocked) return false;
 
   // If formal approval is required (including all legacy virtual standard_full projects), keep locked
   if (isComponentRequired(project, 'approval')) return false;
@@ -976,20 +997,25 @@ export interface WorkflowSettingsDraft {
  * Creates a pure in-memory editable draft from a project's effective workflow configuration.
  * NEVER mutates `project` and NEVER triggers IndexedDB writes on legacy projects.
  */
-export function createWorkflowSettingsDraft(project: Project): WorkflowSettingsDraft {
+export function createWorkflowSettingsDraft(
+  project: Project,
+  externalApprovalLock?: { locked: boolean; reason?: string },
+): WorkflowSettingsDraft {
   const resolved = resolveProjectWorkflowConfig(project);
   const components = {} as Record<WorkflowComponentKey, WorkflowComponentDraftEntry>;
 
   for (const key of ALL_WORKFLOW_COMPONENTS) {
     const pol = resolved.components[key];
+    const extLocked = key === 'approval' && Boolean(externalApprovalLock?.locked);
+    const effectiveLocked = Boolean(pol.governanceLocked) || extLocked;
     components[key] = {
       component: key,
-      requirement: pol.requirement,
+      requirement: effectiveLocked ? 'required' : pol.requirement,
       isPending: Boolean(pol.pendingReason && pol.pendingReason.trim()),
       pendingReason: pol.pendingReason || '',
       notApplicableReason: pol.notApplicableReason || '',
-      governanceLocked: Boolean(pol.governanceLocked),
-      governanceLockReason: pol.governanceLockReason,
+      governanceLocked: effectiveLocked,
+      governanceLockReason: pol.governanceLockReason || (extLocked ? externalApprovalLock?.reason : undefined),
     };
   }
 
@@ -1092,7 +1118,12 @@ export function applyDraftComponentRequirement(
 export function commitWorkflowSettingsDraft(
   project: Project,
   draft: WorkflowSettingsDraft,
-  opts: { actor: string; nowIso?: string },
+  opts: {
+    actor: string;
+    nowIso?: string;
+    externalApprovalLocked?: boolean;
+    externalApprovalLockReason?: string;
+  },
 ): { ok: true; config: ProjectWorkflowConfig; changedCount: number } | { ok: false; errors: string[] } {
   const ts = opts.nowIso || new Date().toISOString();
   const actor = (opts.actor || 'User').trim() || 'User';
@@ -1102,9 +1133,12 @@ export function commitWorkflowSettingsDraft(
   for (const key of ALL_WORKFLOW_COMPONENTS) {
     const prev = resolved.components[key];
     const next = draft.components[key];
-    if (prev.governanceLocked && next.requirement !== 'required') {
+    const effectiveLocked =
+      Boolean(prev.governanceLocked) || (key === 'approval' && Boolean(opts.externalApprovalLocked));
+    if (effectiveLocked && next.requirement !== 'required') {
       errors.push(
         prev.governanceLockReason ||
+          (key === 'approval' ? opts.externalApprovalLockReason : undefined) ||
           `Component "${WORKFLOW_COMPONENT_METADATA[key].label.en}" is locked by governance policy and cannot be changed.`,
       );
     }
