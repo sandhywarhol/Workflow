@@ -484,30 +484,150 @@ export function AgentProposalPanel({
                     </span>
                   </div>
 
-                  {/* Proposed value preview or inline editor */}
+                  {/* Proposed value preview or inline editor (H-04: form inputs for Budget/KPI/Timeline, JSON fallback otherwise) */}
                   {isEditing ? (
                     <div className="stack" style={{ gap: 8, marginBottom: 10 }}>
                       <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-2)' }}>
                         {tr('Edit Proposed Value Before Applying', 'Edit Nilai Usulan Sebelum Diterapkan')}
                       </label>
-                      <textarea
-                        rows={typeof prop.proposedValue === 'string' ? 4 : 8}
-                        value={editBuffer}
-                        onChange={(e) => {
-                          setEditBuffer(e.target.value);
-                          setEditError('');
-                        }}
-                        style={{
-                          width: '100%',
-                          fontFamily: typeof prop.proposedValue === 'string' ? 'inherit' : 'monospace',
-                          fontSize: 12.5,
-                          padding: 10,
-                          borderRadius: 8,
-                          border: '1px solid var(--line-2, #c8c5bc)',
-                          background: '#ffffff',
-                          color: '#1f1f1d',
-                        }}
-                      />
+                      {(() => {
+                        if (prop.targetKey === 'proposal.budget') {
+                          try {
+                            const rows = JSON.parse(editBuffer) as BudgetItem[];
+                            if (Array.isArray(rows)) {
+                              const updateRow = (idx: number, patchRow: Partial<BudgetItem>) => {
+                                const next = rows.map((r, i) => (i === idx ? { ...r, ...patchRow } : r));
+                                setEditBuffer(JSON.stringify(next, null, 2));
+                                setEditError('');
+                              };
+                              return (
+                                <div className="stack" style={{ gap: 6 }}>
+                                  {rows.map((r, idx) => (
+                                    <div key={r.id || idx} className="grid g3" style={{ gap: 6 }}>
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('Category', 'Kategori')}
+                                        value={r.category || ''}
+                                        onChange={(e) => updateRow(idx, { category: e.target.value })}
+                                      />
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('Description', 'Deskripsi')}
+                                        value={r.description || ''}
+                                        onChange={(e) => updateRow(idx, { description: e.target.value })}
+                                      />
+                                      <input
+                                        className="input"
+                                        type="number"
+                                        min={0}
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('Amount (Rp)', 'Nominal (Rp)')}
+                                        value={r.amount ?? 0}
+                                        onChange={(e) => updateRow(idx, { amount: Number(e.target.value) })}
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            }
+                          } catch { /* fallback to textarea */ }
+                        }
+                        if (prop.targetKey === 'assessment.kpis') {
+                          try {
+                            const rows = JSON.parse(editBuffer) as Kpi[];
+                            if (Array.isArray(rows)) {
+                              const updateRow = (idx: number, patchRow: Partial<Kpi>) => {
+                                const next = rows.map((r, i) => (i === idx ? { ...r, ...patchRow } : r));
+                                setEditBuffer(JSON.stringify(next, null, 2));
+                                setEditError('');
+                              };
+                              return (
+                                <div className="stack" style={{ gap: 6 }}>
+                                  {rows.map((r, idx) => (
+                                    <div key={r.id || idx} className="grid g3" style={{ gap: 6 }}>
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('KPI Name', 'Nama KPI')}
+                                        value={r.name || ''}
+                                        onChange={(e) => updateRow(idx, { name: e.target.value })}
+                                      />
+                                      <input
+                                        className="input"
+                                        type="number"
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('Target (optional)', 'Target (opsional)')}
+                                        value={r.target ?? ''}
+                                        onChange={(e) =>
+                                          updateRow(idx, { target: e.target.value === '' ? undefined : Number(e.target.value) })
+                                        }
+                                      />
+                                      <input
+                                        className="input"
+                                        style={{ fontSize: 12 }}
+                                        placeholder={tr('Unit (e.g. %)', 'Satuan (mis. %)')}
+                                        value={r.unit || ''}
+                                        onChange={(e) => updateRow(idx, { unit: e.target.value })}
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            }
+                          } catch { /* fallback to textarea */ }
+                        }
+                        if (prop.targetKey === 'proposal.timeline') {
+                          try {
+                            const tl = JSON.parse(editBuffer) as { startDate?: string; endDate?: string };
+                            if (tl && typeof tl === 'object') {
+                              const updateTl = (patchTl: { startDate?: string; endDate?: string }) => {
+                                setEditBuffer(JSON.stringify({ ...tl, ...patchTl }, null, 2));
+                                setEditError('');
+                              };
+                              return (
+                                <div className="grid g2" style={{ gap: 8 }}>
+                                  <input
+                                    className="input"
+                                    type="date"
+                                    style={{ fontSize: 12 }}
+                                    value={tl.startDate || ''}
+                                    onChange={(e) => updateTl({ startDate: e.target.value })}
+                                  />
+                                  <input
+                                    className="input"
+                                    type="date"
+                                    style={{ fontSize: 12 }}
+                                    value={tl.endDate || ''}
+                                    onChange={(e) => updateTl({ endDate: e.target.value })}
+                                  />
+                                </div>
+                              );
+                            }
+                          } catch { /* fallback to textarea */ }
+                        }
+                        return (
+                          <textarea
+                            rows={typeof prop.proposedValue === 'string' ? 4 : 8}
+                            value={editBuffer}
+                            onChange={(e) => {
+                              setEditBuffer(e.target.value);
+                              setEditError('');
+                            }}
+                            style={{
+                              width: '100%',
+                              fontFamily: typeof prop.proposedValue === 'string' ? 'inherit' : 'monospace',
+                              fontSize: 12.5,
+                              padding: 10,
+                              borderRadius: 8,
+                              border: '1px solid var(--line-2, #c8c5bc)',
+                              background: '#ffffff',
+                              color: '#1f1f1d',
+                            }}
+                          />
+                        );
+                      })()}
                       {editError && (
                         <div style={{ fontSize: 12, color: '#b42318', fontWeight: 500 }}>{editError}</div>
                       )}

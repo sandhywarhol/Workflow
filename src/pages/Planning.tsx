@@ -325,17 +325,41 @@ export function ProposalBuilder({ p, ro }: { p: Project; ro: boolean }) {
   };
   const liveScheduleIssues = validateSchedule(pr.activities, pr.startDate, pr.endDate, pr.targetDeadline, state.settings.lang);
 
+  const stepNaMap: Record<number, boolean> = {
+    3: !isComponentApplicable(p, 'timeline'),
+    4: !isComponentApplicable(p, 'budget'),
+    5: !isComponentApplicable(p, 'kpi'),
+  };
+
   return (
     <div className="stack" style={{ maxWidth: 960 }}>
       {ro && <Alerts tone="teal" errors={[tr('The proposal is locked. If management asks for a revision, you can edit it again.', 'Proposal dikunci. Jika manajemen meminta revisi, Anda dapat mengeditnya kembali.')]} />}
       <div className="stepper">
         {titles.map((t, i) => (
-          <button key={t} className={`step ${i === step ? 'on' : ''} ${i < step ? 'done' : ''}`} disabled={i > max && !pr.completed} onClick={() => go(i)}>
-            <i>{i < step ? '✓' : i + 1}</i>
+          <button
+            key={t}
+            className={`step ${i === step ? 'on' : ''} ${i < step ? 'done' : ''}`}
+            disabled={i > max && !pr.completed}
+            onClick={() => go(i)}
+            style={stepNaMap[i] ? { opacity: 0.65 } : undefined}
+          >
+            <i>{i < step ? '✓' : stepNaMap[i] ? '—' : i + 1}</i>
             {t}
+            {stepNaMap[i] ? ' (N/A)' : ''}
           </button>
         ))}
       </div>
+      {stepNaMap[step] && (
+        <Alerts
+          tone="teal"
+          errors={[
+            tr(
+              'This step is marked Not Applicable in Project Workflow Settings. You may skip directly to the next step.',
+              'Langkah ini ditandai Tidak Berlaku di Pengaturan Workflow Proyek. Anda dapat langsung melanjutkannya.',
+            ),
+          ]}
+        />
+      )}
       <fieldset disabled={ro}>
         <Card title={`${tr('Step', 'Langkah')} ${step + 1} — ${titles[step]}`}>
           {step === 0 && (
