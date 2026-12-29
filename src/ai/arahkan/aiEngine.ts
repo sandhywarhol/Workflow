@@ -27,6 +27,7 @@ import {
   READINESS_DIMENSIONS,
   formatScopeBadgeText,
 } from './assessmentService';
+import { evaluateTobaccoCompliance } from '../../workflow/tobaccoCompliance';
 import type {
   ArahkanFactItem,
   ArahkanInfoStatus,
@@ -285,6 +286,31 @@ function mergeUniqueQuestions(existing: GuidedQuestion[], incoming: GuidedQuesti
   return out;
 }
 
+export interface ArahkanDraftBudgetItem {
+  item: string;
+  amount: number;
+  note?: string;
+}
+
+export interface ArahkanDraftPlan {
+  tujuan: string;
+  bigIdea: string;
+  kegiatan: string[];
+  jadwal: { periode: string; fokus: string }[];
+  budgetBreakdown: ArahkanDraftBudgetItem[];
+  picAllocation: { role: string; tanggungJawab: string }[];
+  kpis: { metric: string; target: string; isAssumption?: boolean }[];
+  assumptions?: string[];
+}
+
+export interface ArahkanConcreteOption {
+  title: string;
+  scope: string;
+  budgetNote: string;
+  timelineAndTeam: string;
+  tradeOff: string;
+}
+
 interface DiscoveryOut {
   assistantReply?: string;
   problemCategory?: string;
@@ -293,6 +319,203 @@ interface DiscoveryOut {
   assumptions?: { label: string; detail: string }[];
   missingInformation?: { label: string; detail: string }[];
   guidedQuestions?: { topic: string; question: string; reason: string; priority?: 'critical' | 'important' | 'optional' }[];
+  concreteOptions?: ArahkanConcreteOption[];
+  draftPlan?: ArahkanDraftPlan;
+}
+
+/**
+ * Extracts the LATEST stated IDR budget ceiling from chronological user messages.
+ * Handles formats like "Rp50.000.000", "Rp 30.000.000", "30 juta", "5jt", "Rp5.000.000".
+ */
+export function extractBudgetCeilingFromText(text: string): number | null {
+  const re = /(?:rp\.?\s*([0-9]{1,3}(?:[.,][0-9]{3})+)(?:\s*(juta|jt|miliar|m))?|([0-9]+(?:[.,][0-9]+)?)\s*(juta|jt|miliar))/gi;
+  let lastVal: number | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1]) {
+      const cleaned = Number(m[1].replace(/[.,]/g, ''));
+      const unit = (m[2] || '').toLowerCase();
+      if (Number.isFinite(cleaned) && cleaned > 0) {
+        if (unit === 'juta' || unit === 'jt') lastVal = cleaned * 1_000_000;
+        else if (unit === 'miliar' || unit === 'm') lastVal = cleaned * 1_000_000_000;
+        else lastVal = cleaned;
+      }
+    } else if (m[3] && m[4]) {
+      const num = Number(m[3].replace(',', '.'));
+      const unit = m[4].toLowerCase();
+      if (Number.isFinite(num) && num > 0) {
+        if (unit === 'juta' || unit === 'jt') lastVal = Math.round(num * 1_000_000);
+        else if (unit === 'miliar') lastVal = Math.round(num * 1_000_000_000);
+      }
+    }
+  }
+  return lastVal;
+}
+
+/**
+ * Deterministically detects extreme scope-vs-resource mismatches (e.g., national 10-city event
+ * with Rp5M budget, 3 days prep, and 1 person) so ARAHKAN always surfaces >= 2 concrete options.
+ */
+export function detectUnrealisticBrief(text: string): { unrealistic: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const budget = extractBudgetCeilingFromText(text);
+  const cityMatch = text.match(/\b([0-9]+)\s*kota\b/i);
+  const cityCount = cityMatch ? Number(cityMatch[1]) : 0;
+  const isNational = /\b(nasional|national|seluruh\s+indonesia)\b/i.test(text) || cityCount >= 5;
+  const prepDaysMatch = text.match(/(?:persiapan|prep(?:aration)?|waktu|timeline|dalam)\s*([0-9]+)\s*hari\b/i);
+  const prepDays = prepDaysMatch ? Number(prepDaysMatch[1]) : null;
+  const soloTeam = /\b(1\s*orang|sendiri|solo|1\s*person|one\s*person)\b/i.test(text);
+
+  if (isNational && budget !== null && budget <= 15_000_000) {
+    reasons.push(`Skala ${cityCount >= 2 ? `${cityCount} kota / nasional` : 'nasional'} dengan budget Rp${budget.toLocaleString('id-ID')} tidak mencukupi untuk event offline serentak`);
+  }
+  if (isNational && prepDays !== null && prepDays <= 7) {
+    reasons.push(`Waktu persiapan ${prepDays} hari terlalu singkat untuk koordinasi lintas kota/nasional`);
+  }
+  if (isNational && soloTeam) {
+    reasons.push('Tenaga 1 orang tidak mungkin mengeksekusi operasional lapangan multi-kota secara bersamaan');
+  }
+  if (prepDays !== null && prepDays <= 3 && soloTeam && budget !== null && budget <= 10_000_000) {
+    reasons.push('Kombinasi persiapan <= 3 hari, 1 orang, dan budget terbatas memerlukan penyederhanaan ruang lingkup');
+  }
+  return { unrealistic: reasons.length >= 2 || (isNational && reasons.length >= 1), reasons };
+}
+
+/**
+ * Determines whether the brief already supplies enough core constraints (objective, audience,
+ * timeline, budget, channel, team) to produce a usable 7-section draft immediately.
+ */
+export function hasSufficientBriefForImmediateDraft(text: string): boolean {
+  const signals = [
+    /\b(tujuan|objective|awareness|penjualan|sales|leads|konversi)\b/i,
+    /\b(target|audiens|audience|usia|dewasa|umur|[0-9]{2}\s*[-–]\s*[0-9]{2})\b/i,
+    /\b(periode|jadwal|timeline|tanggal|bulan|februari|januari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|[0-9]{4})\b/i,
+    /(?:rp\.?\s*[0-9]|juta|jt|budget|anggaran)/i,
+    /\b(kanal|channel|offline|online|instagram|event|aktivasi|komunitas)\b/i,
+    /\b(tim|team|[0-9]+\s*orang)\b/i,
+  ].filter((re) => re.test(text)).length;
+  return signals >= 4;
+}
+
+/**
+ * Deterministically enforces `sum(items.amount) <= budgetCeiling`.
+ * If the AI's itemized breakdown exceeds the ceiling, scales items proportionally and
+ * adjusts rounding so the total NEVER exceeds `budgetCeiling`.
+ */
+export function enforceDraftPlanBudgetCap(
+  items: ArahkanDraftBudgetItem[],
+  budgetCeiling: number | null,
+): { items: ArahkanDraftBudgetItem[]; total: number; adjusted: boolean } {
+  const clean = (items || [])
+    .filter((i) => i && typeof i.item === 'string' && i.item.trim())
+    .map((i) => ({
+      item: i.item.trim(),
+      amount: Math.max(0, Math.round(Number(i.amount) || 0)),
+      note: i.note ? String(i.note).trim() : undefined,
+    }));
+
+  const rawTotal = clean.reduce((sum, i) => sum + i.amount, 0);
+  if (budgetCeiling === null || budgetCeiling <= 0 || rawTotal <= budgetCeiling || rawTotal === 0) {
+    return { items: clean, total: rawTotal, adjusted: false };
+  }
+
+  const ratio = budgetCeiling / rawTotal;
+  const scaled = clean.map((i) => ({
+    ...i,
+    amount: Math.floor((i.amount * ratio) / 50_000) * 50_000,
+  }));
+  let newTotal = scaled.reduce((sum, i) => sum + i.amount, 0);
+  if (newTotal > budgetCeiling && scaled.length > 0) {
+    const diff = newTotal - budgetCeiling;
+    scaled[0].amount = Math.max(0, scaled[0].amount - diff);
+    newTotal = scaled.reduce((sum, i) => sum + i.amount, 0);
+  }
+  return { items: scaled, total: newTotal, adjusted: true };
+}
+
+function formatIdrPlain(n: number): string {
+  return `Rp${Math.round(n).toLocaleString('id-ID')}`;
+}
+
+function formatVerifiedDraftPlanBlock(
+  plan: ArahkanDraftPlan,
+  budgetCeiling: number | null,
+  lang: 'id' | 'en',
+): string {
+  const capped = enforceDraftPlanBudgetCap(plan.budgetBreakdown || [], budgetCeiling);
+  const lines: string[] = [
+    lang === 'en' ? '\n\n---\n### Actionable Draft Plan (ARAHKAN)' : '\n\n---\n### Draf Rencana Kerja (ARAHKAN)',
+    `**1. ${lang === 'en' ? 'Objective' : 'Tujuan'}:** ${plan.tujuan}`,
+    `**2. Big Idea:** ${plan.bigIdea}`,
+  ];
+  if (plan.kegiatan?.length) {
+    lines.push(`**3. ${lang === 'en' ? 'Activities' : 'Kegiatan'}:**`);
+    plan.kegiatan.forEach((k, idx) => lines.push(`${idx + 1}. ${k}`));
+  }
+  if (plan.jadwal?.length) {
+    lines.push(`**4. ${lang === 'en' ? 'Schedule' : 'Jadwal'}:**`);
+    plan.jadwal.forEach((j) => lines.push(`- **${j.periode}:** ${j.fokus}`));
+  }
+  if (capped.items.length > 0) {
+    const capNote =
+      budgetCeiling != null
+        ? ` (${lang === 'en' ? 'Budget Ceiling' : 'Batas Budget'}: ${formatIdrPlain(budgetCeiling)}${capped.adjusted ? ' — disesuaikan otomatis agar tidak melebihi batas' : ''})`
+        : '';
+    lines.push(`**5. ${lang === 'en' ? 'Budget Breakdown' : 'Rincian Budget'}**${capNote}:`);
+    capped.items.forEach((b) => {
+      lines.push(`- ${b.item}: **${formatIdrPlain(b.amount)}**${b.note ? ` — ${b.note}` : ''}`);
+    });
+    lines.push(`- **Total Budget: ${formatIdrPlain(capped.total)}**${budgetCeiling != null ? ` (Sisa buffer: ${formatIdrPlain(Math.max(0, budgetCeiling - capped.total))})` : ''}`);
+  }
+  if (plan.picAllocation?.length) {
+    lines.push(`**6. PIC:**`);
+    const defaultRoleNames = [
+      'Project Lead & Partnership',
+      'Content & Social Media Lead',
+      'Event Operations Lead',
+      'Logistics & Administration Lead',
+    ];
+    plan.picAllocation.forEach((p, idx) => {
+      const rec = p as Record<string, unknown>;
+      let role = String(rec.role || rec.pic || rec.name || '').trim();
+      // Ensure every PIC has an explicit functional role name (never bare "PIC 1" without a role)
+      if (!role || /^pic\s*\d+\s*(?:\[asumsi\])?$/i.test(role)) {
+        const fallbackRole = defaultRoleNames[idx % defaultRoleNames.length];
+        role = `${fallbackRole} [Asumsi]`;
+      }
+      const duty = String(rec.tanggungJawab || rec.responsibility || rec.tugas || rec.description || rec.tasks || '').trim();
+      lines.push(duty ? `- **${role}:** ${duty}` : `- **${role}**`);
+    });
+  }
+  if (plan.kpis?.length) {
+    lines.push(`**7. KPI:**`);
+    plan.kpis.forEach((k) => {
+      const hasBaselineTag = /belum\s+ada\s+baseline|no\s+baseline/i.test(k.target);
+      const needsTag = k.isAssumption !== false && !hasBaselineTag;
+      const cleanTarget = k.target.replace(/\s*`?\[asumsi\]`?/gi, '').trim();
+      const tag = needsTag ? (lang === 'en' ? ' `[Assumption — no baseline yet]`' : ' `[Asumsi — belum ada baseline]`') : '';
+      lines.push(`- **${k.metric}:** ${cleanTarget}${tag}`);
+    });
+  }
+  if (plan.assumptions?.length) {
+    lines.push(`**${lang === 'en' ? 'Key Assumptions [Assumption]' : 'Asumsi Utama [Asumsi]'}:**`);
+    plan.assumptions.forEach((a) => lines.push(`- [Asumsi] ${a.replace(/^\[asumsi\]\s*/i, '')}`));
+  }
+  return lines.join('\n');
+}
+
+function formatConcreteOptionsBlock(options: ArahkanConcreteOption[], lang: 'id' | 'en'): string {
+  if (!options || options.length === 0) return '';
+  const lines: string[] = [
+    lang === 'en' ? '\n\n---\n### Concrete Feasible Options' : '\n\n---\n### Opsi Konkret yang Realistis',
+  ];
+  options.forEach((o, idx) => {
+    const cleanTitle = (o.title || '').replace(/^(?:opsi|option)\s*\d+\s*[:.\-–]\s*/i, '').trim();
+    lines.push(
+      `\n**Opsi ${idx + 1}: ${cleanTitle}**\n- Ruang Lingkup: ${o.scope}\n- Budget: ${o.budgetNote}\n- Jadwal & Tim: ${o.timelineAndTeam}\n- Trade-off: ${o.tradeOff}`,
+    );
+  });
+  return lines.join('\n');
 }
 
 /* ========================= 1. HYBRID DISCOVERY ========================= */
@@ -310,13 +533,66 @@ export async function runArahkanDiscoveryTurn(
       : [...params.session.messages],
   };
 
+  // Workflow Core PP 28/2024 Tobacco Compliance Gate (ALWAYS takes precedence over planning/drafting, online & offline)
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: trimmedMsg || working.problemDescription,
+    additionalContextText: [working.title, working.problemDescription, ...working.messages.map((m) => m.content)].join('\n'),
+    companyKnowledge: params.companyKnowledge,
+    activeCompanyId: working.companyId,
+    lang: params.lang,
+  });
+  if (tobaccoCheck.blocked && tobaccoCheck.refusalMessage) {
+    const tsBlock = new Date().toISOString();
+    const blockedSession: ArahkanSession = {
+      ...working,
+      updatedAt: tsBlock,
+      messages: [
+        ...working.messages,
+        {
+          id: uid(),
+          role: 'assistant',
+          content: tobaccoCheck.refusalMessage,
+          ts: tsBlock,
+          stage: working.currentStage,
+        },
+      ],
+      auditTrail: [
+        createAuditEvent(working.currentStage, 'system', `Blocked by Workflow Core PP 28/2024 tobacco compliance (${tobaccoCheck.decision})`),
+        ...working.auditTrail,
+      ],
+    };
+    return { ok: true, session: blockedSession };
+  }
+
+  // Chronological user text for budget ceiling (latest wins), unrealistic check, and max-1-round draft trigger
+  const userTextChronological = [
+    working.problemDescription,
+    ...working.messages.filter((m) => m.role === 'user').map((m) => m.content),
+  ].join('\n');
+  const latestBudgetCeiling = extractBudgetCeilingFromText(userTextChronological);
+  const unrealisticCheck = detectUnrealisticBrief(userTextChronological);
+  const priorAssistantTurns = working.messages.filter((m) => m.role === 'assistant').length;
+  const mustProduceDraftPlan =
+    !unrealisticCheck.unrealistic &&
+    (priorAssistantTurns >= 1 || hasSufficientBriefForImmediateDraft(userTextChronological));
+
   params.onPhaseChange?.('understanding');
   const query = `${working.title} ${working.problemDescription} ${trimmedMsg}`;
   params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks({ ...params, session: working }, query);
 
+  const sysPrompt = buildDiscoverySystemPrompt(params.lang, {
+    mustProduceDraftPlan,
+    budgetCeilingIdr: latestBudgetCeiling,
+    isUnrealisticBrief: unrealisticCheck.unrealistic,
+    unrealisticReasons: unrealisticCheck.reasons,
+  });
+
   const messages: ChatMessage[] = [
-    { role: 'system', content: buildDiscoverySystemPrompt(params.lang) },
+    {
+      role: 'system',
+      content: tobaccoCheck.promptGuardrail ? `${sysPrompt}\n\n${tobaccoCheck.promptGuardrail}` : sysPrompt,
+    },
     {
       role: 'user',
       content: `${buildSessionContextSummary(working)}\n\nLatest User Input:\n${trimmedMsg || working.problemDescription}\n\n${combinedBlock}`,
@@ -334,9 +610,30 @@ export async function runArahkanDiscoveryTurn(
       if (!p || typeof p.assistantReply !== 'string' || !p.assistantReply.trim()) {
         return 'Discovery JSON missing assistantReply';
       }
-      const validQs = (p.guidedQuestions || []).filter((q) => q && typeof q.question === 'string' && q.question.trim().length >= 5);
-      if (validQs.length === 0) {
-        return 'Discovery JSON missing valid guidedQuestions';
+      if (unrealisticCheck.unrealistic) {
+        const opts = (p.concreteOptions || []).filter((o) => o && o.title && o.scope);
+        if (opts.length < 2) {
+          return 'Unrealistic brief requires at least 2 concreteOptions in JSON';
+        }
+      }
+      if (mustProduceDraftPlan) {
+        const dp = p.draftPlan;
+        if (
+          !dp ||
+          !dp.tujuan ||
+          !dp.bigIdea ||
+          !Array.isArray(dp.kegiatan) ||
+          dp.kegiatan.length === 0 ||
+          !Array.isArray(dp.budgetBreakdown) ||
+          dp.budgetBreakdown.length === 0
+        ) {
+          return 'Actionable draftPlan missing required fields (tujuan, bigIdea, kegiatan, budgetBreakdown)';
+        }
+      } else if (!unrealisticCheck.unrealistic) {
+        const validQs = (p.guidedQuestions || []).filter((q) => q && typeof q.question === 'string' && q.question.trim().length >= 5);
+        if (validQs.length === 0) {
+          return 'Discovery JSON missing valid guidedQuestions';
+        }
       }
       return null;
     },
@@ -348,6 +645,16 @@ export async function runArahkanDiscoveryTurn(
   }
   params.onPhaseChange?.('validating');
   const parsed = parsedRes.data;
+
+  // Assemble final assistantReply with deterministically budget-capped draftPlan & concreteOptions
+  let finalReply = parsed.assistantReply?.trim() || 'Discovery updated.';
+  if (parsed.concreteOptions && parsed.concreteOptions.length >= 2 && !/Opsi\s+2:/i.test(finalReply)) {
+    finalReply += formatConcreteOptionsBlock(parsed.concreteOptions, params.lang);
+  }
+  if (parsed.draftPlan && parsed.draftPlan.tujuan && parsed.draftPlan.bigIdea) {
+    // Always append the deterministically budget-verified 7-section draft block so total <= ceiling is guaranteed
+    finalReply += formatVerifiedDraftPlanBlock(parsed.draftPlan, latestBudgetCeiling, params.lang);
+  }
 
   const ts2 = new Date().toISOString();
   const newFacts: ArahkanFactItem[] = [
@@ -410,7 +717,7 @@ export async function runArahkanDiscoveryTurn(
       {
         id: uid(),
         role: 'assistant',
-        content: parsed.assistantReply?.trim() || 'Discovery updated.',
+        content: finalReply,
         ts: ts2,
         stage: working.currentStage,
         sourceReferences: assembled.context.sourceReferences,
@@ -433,13 +740,27 @@ export async function runArahkanAnalysis(
 ): Promise<{ ok: boolean; session: ArahkanSession; error?: string }> {
   const caller = params.llmCall ?? defaultLlmCaller;
   const s = params.session;
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: [s.title, s.problemDescription, ...s.messages.map((m) => m.content)].join('\n'),
+    companyKnowledge: params.companyKnowledge,
+    activeCompanyId: s.companyId,
+    lang: params.lang,
+  });
+  if (tobaccoCheck.blocked && tobaccoCheck.refusalMessage) {
+    return { ok: false, session: s, error: tobaccoCheck.refusalMessage };
+  }
   params.onPhaseChange?.('understanding');
   const query = `${s.title} ${s.problemCategory} ${s.problemDescription} situation analysis framework audience`;
   params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks(params, query);
 
   const messages: ChatMessage[] = [
-    { role: 'system', content: buildAnalysisSystemPrompt(params.lang) },
+    {
+      role: 'system',
+      content: tobaccoCheck.promptGuardrail
+        ? `${buildAnalysisSystemPrompt(params.lang)}\n\n${tobaccoCheck.promptGuardrail}`
+        : buildAnalysisSystemPrompt(params.lang),
+    },
     { role: 'user', content: `${buildSessionContextSummary(s)}\n\n${combinedBlock}` },
   ];
 
@@ -595,13 +916,27 @@ export async function runArahkanStrategy(
 ): Promise<{ ok: boolean; session: ArahkanSession; error?: string }> {
   const caller = params.llmCall ?? defaultLlmCaller;
   const s = params.session;
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: [s.title, s.problemDescription, ...s.messages.map((m) => m.content)].join('\n'),
+    companyKnowledge: params.companyKnowledge,
+    activeCompanyId: s.companyId,
+    lang: params.lang,
+  });
+  if (tobaccoCheck.blocked && tobaccoCheck.refusalMessage) {
+    return { ok: false, session: s, error: tobaccoCheck.refusalMessage };
+  }
   params.onPhaseChange?.('understanding');
   const query = `${s.title} ${s.problemCategory} ${s.analysis?.recommendedInterventionType || ''} strategy alternatives KPI action plan`;
   params.onPhaseChange?.('retrieving_knowledge');
   const { assembled, combinedBlock } = await gatherKnowledgeBlocks(params, query);
 
   const messages: ChatMessage[] = [
-    { role: 'system', content: buildStrategySystemPrompt(params.lang) },
+    {
+      role: 'system',
+      content: tobaccoCheck.promptGuardrail
+        ? `${buildStrategySystemPrompt(params.lang)}\n\n${tobaccoCheck.promptGuardrail}`
+        : buildStrategySystemPrompt(params.lang),
+    },
     { role: 'user', content: `${buildSessionContextSummary(s)}\n\n${combinedBlock}` },
   ];
 

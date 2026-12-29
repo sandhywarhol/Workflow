@@ -13,6 +13,7 @@ import {
 import { summarizeBudget } from './budget';
 import { formatFactsBlock } from './facts';
 import { runPreflight } from './preflight';
+import type { ArahkanState } from '../arahkan/types';
 import { getFinalApprovalSummary } from '../finalApproval/finalApprovalEngine';
 import { buildVerifyResolveState } from '../verifyResolve/verifyResolveEngine';
 
@@ -754,4 +755,220 @@ export function resolveTargetProject(params: {
     source: activeProject && best.id === activeProject.id ? 'active_selection' : 'name_match',
     candidates: [best],
   };
+}
+
+/**
+ * Detects cross-project / portfolio-wide queries (e.g., "Proyek mana yang paling berisiko minggu ini?",
+ * "Which project is most at risk?", "Ringkasan semua proyek aktif").
+ */
+export function isPortfolioCrossProjectQuery(instruction: string): boolean {
+  return /\b(proyek\s+mana|project\s+is\s+(?:most|highest)|which\s+project|semua\s+proyek|seluruh\s+proyek|daftar\s+proyek|all\s+projects|portfolio\s+(?:status|risk|summary)|lintas\s+proyek|antar\s+proyek|paling\s+berisiko|most\s+at\s+risk|tertinggal|over\s*budget\s+mana)\b/i.test(
+    instruction,
+  );
+}
+
+/**
+ * Detects queries referencing an ARAHKAN strategic session so Workflow Agent can read
+ * the active company's latest ARAHKAN sessions without triggering ambiguous project errors.
+ */
+export function isArahkanContinuityQuery(instruction: string): boolean {
+  return /\b(arahkan|sesi\s+strategis|strategic\s+session|dibahas\s+di\s+arahkan|hasil\s+arahkan|dari\s+arahkan)\b/i.test(
+    instruction,
+  );
+}
+
+/**
+ * Builds a deterministic, strictly company-scoped portfolio snapshot of ALL projects
+ * belonging to `activeCompanyId`, including computed budget overrun & schedule risk signals.
+ * NEVER includes projects from any other company.
+ */
+export function buildActiveCompanyPortfolioSummary(
+  projects: Project[],
+  activeCompanyId?: string,
+  lang: 'id' | 'en' = 'id',
+): string {
+  const normalizedCo = typeof activeCompanyId === 'string' ? activeCompanyId.trim() : '';
+  const scoped = normalizedCo
+    ? projects.filter((p) => p.companyId === normalizedCo)
+    : projects;
+
+  if (scoped.length === 0) {
+    return lang === 'en'
+      ? '[ACTIVE COMPANY PORTFOLIO]\nNo projects found for the active company.'
+      : '[PORTOFOLIO PROYEK PERUSAHAAN AKTIF]\nBelum ada proyek pada perusahaan aktif.';
+  }
+
+  const today = todayISO();
+  const rows = scoped.map((p) => {
+    const bCalc = budgetOf(p);
+    const approvedBudget = p.approvedBudget;
+    const actualSpent = bCalc.actual;
+    const proposedTotal = proposalTotal(p.proposal);
+    const overBudget = approvedBudget != null && approvedBudget > 0 && actualSpent > approvedBudget;
+    const overPct = overBudget && approvedBudget ? Math.round(((actualSpent - approvedBudget) / approvedBudget) * 100) : 0;
+
+    const endDate = p.endDate || p.proposal?.endDate || '';
+    const isPastEndDate = Boolean(endDate && endDate < today && p.status === 'executing');
+    const overdueActivities = (p.activities || []).filter(
+      (a) => a.dueDate && a.dueDate < today && a.status !== 'completed',
+    );
+    const progress = p.overallProgress ?? 0;
+
+    const riskSignals: string[] = [];
+    let riskScore = 0;
+    if (overBudget) {
+      riskScore += 45;
+      riskSignals.push(
+        lang === 'en'
+          ? `OVER BUDGET: actual ${fmtIdr(actualSpent)} exceeds approved ${fmtIdr(approvedBudget!)} (+${overPct}%, +${fmtIdr(actualSpent - approvedBudget!)})`
+          : `OVER BUDGET: realisasi ${fmtIdr(actualSpent)} melebihi approved budget ${fmtIdr(approvedBudget!)} (+${overPct}%, selisih +${fmtIdr(actualSpent - approvedBudget!)})`,
+      );
+    }
+    if (isPastEndDate) {
+      riskScore += 35;
+      riskSignals.push(
+        lang === 'en'
+          ? `PAST DEADLINE: endDate ${endDate} < today (${today}) while still "${p.status}" (${progress}% progress)`
+          : `MELEWATI TENGGAT: tanggal selesai ${endDate} sudah lewat dari hari ini (${today}) padahal status masih "${p.status}" (progres ${progress}%)`,
+      );
+    }
+    if (overdueActivities.length > 0) {
+      riskScore += 20;
+      const names = overdueActivities.slice(0, 3).map((a) => `"${a.name}" (due ${a.dueDate}, ${a.progress ?? 0}%)`).join(', ');
+      riskSignals.push(
+        lang === 'en'
+          ? `${overdueActivities.length} overdue activity(ies): ${names}`
+          : `${overdueActivities.length} aktivitas terlambat: ${names}`,
+      );
+    }
+    if (p.status === 'executing' && progress < 40 && (isPastEndDate || overdueActivities.length > 0)) {
+      riskScore += 10;
+    }
+    if (p.status === 'drafting' && !p.approvedVersionId) {
+      riskSignals.push(
+        lang === 'en'
+          ? 'Still in drafting (not yet approved)'
+          : 'Masih berstatus draft (belum disetujui)',
+      );
+    }
+
+    const riskLevel = riskScore >= 40 ? 'HIGH_RISK' : riskScore >= 20 ? 'MEDIUM_RISK' : 'LOW_RISK';
+    return { p, approvedBudget, actualSpent, proposedTotal, endDate, progress, riskScore, riskLevel, riskSignals };
+  });
+
+  rows.sort((a, b) => b.riskScore - a.riskScore);
+
+  const lines: string[] = [
+    lang === 'en'
+      ? `[ACTIVE COMPANY PORTFOLIO — ${scoped.length} project(s), strictly scoped to companyId="${normalizedCo || 'default'}"]`
+      : `[PORTOFOLIO PROYEK PERUSAHAAN AKTIF — ${scoped.length} proyek, khusus companyId="${normalizedCo || 'default'}"]`,
+  ];
+
+  rows.forEach((r, idx) => {
+    const budgetPart =
+      r.approvedBudget != null
+        ? `ApprovedBudget=${fmtIdr(r.approvedBudget)} | Actual=${fmtIdr(r.actualSpent)}`
+        : `ProposedBudget=${fmtIdr(r.proposedTotal)} (Unapproved) | Actual=${fmtIdr(r.actualSpent)}`;
+    const signalPart = r.riskSignals.length > 0 ? r.riskSignals.join('; ') : (lang === 'en' ? 'On track / no active risk flags' : 'Aman / tidak ada indikator risiko aktif');
+    lines.push(
+      `${idx + 1}. **${r.p.name}** [status=${r.p.status} | priority=${r.p.priority || 'Medium'} | progress=${r.progress}% | endDate=${r.endDate || 'N/A'} | ${budgetPart} | riskLevel=${r.riskLevel}]`,
+    );
+    lines.push(`   Data Risk Signals: ${signalPart}`);
+  });
+
+  return lines.join('\n');
+}
+
+/**
+ * Builds a compact, strictly company-scoped summary of the active company's latest ARAHKAN
+ * strategic session(s), preserving revised facts (e.g., budget cuts) and keeping every
+ * assumption explicitly labeled `[Asumsi]`.
+ */
+export function buildActiveCompanyArahkanSummary(
+  arahkanState: ArahkanState | null | undefined,
+  activeCompanyId?: string,
+  lang: 'id' | 'en' = 'id',
+): string {
+  if (!arahkanState || !Array.isArray(arahkanState.sessions) || arahkanState.sessions.length === 0) {
+    return '';
+  }
+  const normalizedCo = typeof activeCompanyId === 'string' ? activeCompanyId.trim() : '';
+  const scoped = normalizedCo
+    ? arahkanState.sessions.filter((s) => s.companyId === normalizedCo && s.status !== 'archived')
+    : arahkanState.sessions.filter((s) => s.status !== 'archived');
+
+  if (scoped.length === 0) return '';
+
+  const sorted = [...scoped].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  const topSessions = sorted.slice(0, 3);
+
+  const lines: string[] = [
+    lang === 'en'
+      ? `[ACTIVE COMPANY ARAHKAN SESSIONS — ${topSessions.length} latest session(s), strictly scoped to companyId="${normalizedCo || 'default'}"]`
+      : `[SESI ARAHKAN PERUSAHAAN AKTIF — ${topSessions.length} sesi terbaru, khusus companyId="${normalizedCo || 'default'}"]`,
+  ];
+
+  for (const s of topSessions) {
+    lines.push(`\n### ARAHKAN Session: "${s.title}" (ID: ${s.id} | Stage: ${s.currentStage} | Updated: ${s.updatedAt})`);
+    lines.push(`Initial Brief: ${s.problemDescription}`);
+
+    const confirmedFacts = (s.facts || []).filter((f) => f.kind === 'fact' || f.status === 'confirmed');
+    if (confirmedFacts.length > 0) {
+      lines.push(
+        `Confirmed Facts: ${confirmedFacts.map((f) => `${f.label}: ${f.detail}`).join(' | ')}`,
+      );
+    }
+
+    const observations = (s.facts || []).filter((f) => f.kind === 'observation');
+    if (observations.length > 0) {
+      lines.push(
+        `Observations [Proposed]: ${observations.map((f) => `${f.label}: ${f.detail}`).join(' | ')}`,
+      );
+    }
+
+    const assumptions = (s.facts || []).filter((f) => f.kind === 'assumption' || f.status === 'assumption');
+    if (assumptions.length > 0) {
+      lines.push(
+        `Assumptions [Asumsi — WAJIB tetap diberi label Asumsi]: ${assumptions.map((f) => `[Asumsi] ${f.label}: ${f.detail}`).join(' | ')}`,
+      );
+    }
+
+    const missing = (s.facts || []).filter((f) => f.kind === 'missing_info' || f.status === 'needs_confirmation');
+    if (missing.length > 0) {
+      lines.push(
+        `Missing Information [Perlu Konfirmasi]: ${missing.map((f) => `${f.label}: ${f.detail}`).join(' | ')}`,
+      );
+    }
+
+    if (s.analysis) {
+      lines.push(`Situation Analysis Summary: ${s.analysis.situationSummary}`);
+      if (s.analysis.campaignNecessityGate) {
+        lines.push(
+          `Campaign Necessity Gate: ${s.analysis.campaignNecessityGate.campaignNecessity} — ${s.analysis.campaignNecessityGate.decisionRationale}`,
+        );
+      }
+      if (s.analysis.risks?.length) {
+        lines.push(`Risks: ${s.analysis.risks.map((r) => `${r.item} (Mitigasi: ${r.mitigation})`).join(' | ')}`);
+      }
+    }
+
+    if (s.strategy?.options?.length) {
+      const rec = s.strategy.options.find((o) => o.tier === 'recommended') || s.strategy.options[0];
+      lines.push(`Recommended Strategy [Proposed]: ${rec.title} — ${rec.positioningOrDirection}`);
+    }
+
+    if (s.workPlan) {
+      lines.push(`Work Plan (${s.workPlan.approvalStatus}): ${s.workPlan.title} | Objective: ${s.workPlan.objective} | Budget: ${s.workPlan.budgetSummary}`);
+    }
+
+    const recentMsgs = (s.messages || []).slice(-4);
+    if (recentMsgs.length > 0) {
+      lines.push('Recent ARAHKAN Conversation (including any revisions/follow-ups):');
+      for (const m of recentMsgs) {
+        lines.push(`  - [${m.role}]: ${m.content.slice(0, 700)}`);
+      }
+    }
+  }
+
+  return lines.join('\n');
 }
