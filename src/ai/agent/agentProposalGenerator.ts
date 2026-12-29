@@ -23,6 +23,8 @@ import type {
 import { todayISO, addDays } from '../../calc';
 import { getComponentInfoStatus, isComponentApplicable } from '../../workflow/adaptiveConfig';
 import { GeminiReasoningService } from '../services/geminiReasoningService';
+import type { CompanyKnowledgeState } from '../companyKnowledge/types';
+import { evaluateTobaccoCompliance } from '../../workflow/tobaccoCompliance';
 import {
   canProposeForComponent,
   type StageAgentProposalInput,
@@ -62,9 +64,33 @@ export function buildDeterministicAgentProposal(
   project: Project,
   component: WorkflowComponentKey,
   lang: Lang = 'id',
+  companyKnowledge?: CompanyKnowledgeState | null,
 ): { ok: true; input: StageAgentProposalInput } | { ok: false; error: string } {
   const check = canProposeForComponent(project, component);
   if (!check.allowed) return { ok: false, error: check.reason };
+
+  // Workflow Core PP 28/2024 Tobacco Compliance Gate (applies in offline fallback & online mode)
+  const projectComplianceText = [
+    project.name,
+    project.description,
+    project.assessment?.background,
+    project.assessment?.objective,
+    project.assessment?.audience,
+    project.assessment?.includedScope,
+    project.proposal?.approach,
+    project.proposal?.rationale,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: projectComplianceText,
+    companyKnowledge,
+    activeCompanyId: project.companyId,
+    lang,
+  });
+  if (tobaccoCheck.blocked) {
+    return { ok: false, error: tobaccoCheck.refusalMessage || 'Blocked by PP Nomor 28 Tahun 2024 tobacco compliance.' };
+  }
 
   const pName = project.name || 'Project';
   const objHint = project.assessment?.objective?.trim() || project.description?.trim() || pName;
@@ -328,15 +354,39 @@ export async function generateAgentProposalWithGeminiOrFallback(params: {
   aiSettings?: AiSettings;
   lang?: Lang;
   useGemini?: boolean;
+  companyKnowledge?: CompanyKnowledgeState | null;
 }): Promise<{ ok: true; input: StageAgentProposalInput } | { ok: false; error: string }> {
   const lang = params.lang || 'id';
   const check = canProposeForComponent(params.project, params.component);
   if (!check.allowed) return { ok: false, error: check.reason };
 
-  const fallback = buildDeterministicAgentProposal(params.project, params.component, lang);
+  const fallback = buildDeterministicAgentProposal(params.project, params.component, lang, params.companyKnowledge);
   if (!fallback.ok) return fallback;
 
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: [
+      params.project.name,
+      params.project.description,
+      params.project.assessment?.objective,
+      params.project.assessment?.audience,
+      params.project.assessment?.includedScope,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    companyKnowledge: params.companyKnowledge,
+    activeCompanyId: params.project.companyId,
+    lang,
+  });
+
   if (!params.useGemini || !params.aiSettings?.geminiApiKey?.trim()) {
+    if (tobaccoCheck.isTobaccoContext && fallback.ok) {
+      fallback.input.assumptions = [
+        ...fallback.input.assumptions,
+        lang === 'en'
+          ? 'PP 28/2024 Tobacco Compliance: adult-only (21+), no social media advertising/promotion — [Perlu cek legal].'
+          : 'Kepatuhan Tembakau PP 28/2024: khusus dewasa 21 tahun ke atas, tanpa iklan/promosi media sosial — [Perlu cek legal].',
+      ];
+    }
     return fallback;
   }
 
@@ -348,6 +398,7 @@ export async function generateAgentProposalWithGeminiOrFallback(params: {
       params.project.assessment?.objective ? `Objective: ${params.project.assessment.objective}` : '',
       `Language: ${lang === 'id' ? 'Indonesian' : 'English'}`,
       `STRICT RULES: Never fabricate employee names, confirmed supplier quotes, approved budgets, or actual performance results. Explicitly list assumptions and missingInfo.`,
+      tobaccoCheck.promptGuardrail || '',
       `Return ONLY valid JSON matching: { "proposedValue": <same shape as example>, "rationale": string, "assumptions": string[], "missingInfo": string[], "uncertaintyNote": string }`,
       `Example proposedValue shape: ${JSON.stringify(fallback.input.proposedValue)}`,
     ]

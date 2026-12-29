@@ -79,6 +79,7 @@ function normalizePriority(raw?: string): 'High' | 'Medium' | 'Low' {
 }
 
 import type { ArahkanAiPhase } from './ArahkanCompanion';
+import { evaluateTobaccoCompliance } from '../../workflow/tobaccoCompliance';
 
 export interface GenerateWorkPlanParams {
   session: ArahkanSession;
@@ -100,6 +101,22 @@ export async function generateArahkanWorkPlan(
   params: GenerateWorkPlanParams,
 ): Promise<{ ok: boolean; session: ArahkanSession; workPlan?: ArahkanWorkPlan; error?: string }> {
   const { session, planType, period, lang } = params;
+
+  // Workflow Core PP 28/2024 Tobacco Compliance Gate (runs BEFORE Work Plan generation, online & offline)
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: [session.title, session.problemDescription, params.additionalGuidance || '', ...session.messages.map((m) => m.content)].join('\n'),
+    companyKnowledge: params.companyKnowledge,
+    activeCompanyId: session.companyId,
+    lang,
+  });
+  if (tobaccoCheck.blocked) {
+    return {
+      ok: false,
+      session,
+      error: tobaccoCheck.refusalMessage,
+    };
+  }
+
   if (!session.analysis && !session.strategy) {
     return {
       ok: false,

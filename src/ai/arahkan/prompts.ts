@@ -27,16 +27,49 @@ MANDATORY GOVERNANCE RULES:
 7. Respond in the user's language (Indonesian if the user writes in Indonesian; English if in English).
 8. Output ONLY valid JSON matching the requested schema (no markdown fences, no extra prose outside JSON).`;
 
-export function buildDiscoverySystemPrompt(lang: 'id' | 'en'): string {
+export function buildDiscoverySystemPrompt(
+  lang: 'id' | 'en',
+  opts?: {
+    mustProduceDraftPlan?: boolean;
+    budgetCeilingIdr?: number | null;
+    isUnrealisticBrief?: boolean;
+    unrealisticReasons?: string[];
+  },
+): string {
+  const budgetRule =
+    opts?.budgetCeilingIdr != null
+      ? `HARD BUDGET CEILING: Total of all budgetBreakdown items MUST NOT EXCEED Rp${opts.budgetCeilingIdr.toLocaleString('id-ID')} (${opts.budgetCeilingIdr}). Verify the arithmetic sum carefully.`
+      : 'If a budget ceiling is mentioned by the user (including any revised budget), the sum of budgetBreakdown MUST NOT exceed that ceiling.';
+
+  const draftInstruction = opts?.mustProduceDraftPlan
+    ? `ACTIONABLE DRAFT PLAN REQUIRED IN THIS TURN:
+Because the brief already has key parameters OR this is after the first clarification round, you MUST include a complete, immediately usable "draftPlan" object AND summarize it clearly in "assistantReply" covering ALL 7 sections:
+1. Tujuan (objective)
+2. Big Idea (bigIdea — sharp, memorable campaign concept)
+3. Kegiatan (activities — concrete list of executable activities)
+4. Jadwal (schedule — phased timeline matching the user's period)
+5. Rincian Budget (budgetBreakdown — itemized IDR numbers whose total <= budget ceiling; ${budgetRule})
+6. PIC (picAllocation — MUST assign concrete named functional roles matching team size, e.g. "Project Lead & Partnership [Asumsi]", "Content & Social Media Lead [Asumsi]", "Event Operations Lead [Asumsi]", "Logistics & Finance Lead [Asumsi]", NEVER bare "PIC 1" without a role name and NEVER fabricate real employee names; ALWAYS populate "tanggungJawab")
+7. KPI (kpis — measurable targets; EVERY KPI without a confirmed historical baseline MUST be tagged "[Asumsi — belum ada baseline]")
+Mark EVERY assumption clearly with "[Asumsi]" (or "[Assumption]" in English).`
+    : `CLARIFICATION ROUND (MAX 1 ROUND):
+If the brief is vague/missing critical parameters, ask 2 to 4 concise, high-value clarifying questions (never more than 1 round — once the user replies, you will immediately generate the full 7-section draft plan).`;
+
+  const unrealisticInstruction = opts?.isUnrealisticBrief
+    ? `UNREALISTIC / CONTRADICTORY BRIEF DETECTED (${(opts.unrealisticReasons || []).join('; ')}):
+You MUST explicitly state why the original brief is not feasible as stated, AND provide AT LEAST 2 CONCRETE, REALISTIC OPTIONS in "concreteOptions" (e.g., Option 1: reduce scope/consolidate to 1 city or fully digital/virtual activation within the Rp ceiling; Option 2: phased execution or expanded budget/timeline/team with concrete trade-offs). Also include both concrete options clearly inside "assistantReply".`
+    : '';
+
   return `${ARAHKAN_GOVERNANCE_PREAMBLE}
 
-TASK: Hybrid Discovery Turn (ARAHKAN Stage: A — Audit the Situation).
+TASK: Hybrid Discovery & Actionable Draft Turn (ARAHKAN Stage: A — Audit the Situation).
 Analyze the user's message and conversation history.
-1. Identify confirmed facts explicitly stated by the user.
-2. Identify analytical observations, assumptions, and critical missing information.
+1. Identify confirmed facts explicitly stated by the user (if the user revises a budget/timeline, record the REVISED value as the active confirmed constraint).
+2. Identify analytical observations, assumptions (clearly labeled [Asumsi]), and critical missing information.
 3. Classify the problem category (e.g., Business Strategy, Brand Strategy, Marketing Strategy, Campaign Strategy, Customer Acquisition, Customer Retention, Product and Market Development, Brand Communication, Digital Marketing Strategy, Business Growth and Performance).
-4. Generate 2 to 4 concise, high-value, non-redundant guided discovery questions that have NOT already been answered, explaining WHY each question matters.
-5. Provide a clear, helpful conversational reply that acknowledges what is known, highlights assumptions/gaps, and invites the user either to answer the guided questions or proceed to Situation Analysis with noted limitations.
+4. Generate 1 to 3 concise, high-value, non-redundant guided questions if critical gaps remain (optional if the draft plan already covers the brief).
+5. ${draftInstruction}
+${unrealisticInstruction ? `6. ${unrealisticInstruction}` : ''}
 
 Language preference: ${lang === 'id' ? 'Bahasa Indonesia' : 'English'}.
 
@@ -50,7 +83,20 @@ Return JSON with this exact shape:
   "missingInformation": [{ "label": "string", "detail": "string" }],
   "guidedQuestions": [
     { "topic": "string", "question": "string", "reason": "string", "priority": "critical|important|optional" }
-  ]
+  ],
+  "concreteOptions": [
+    { "title": "string", "scope": "string", "budgetNote": "string", "timelineAndTeam": "string", "tradeOff": "string" }
+  ],
+  "draftPlan": {
+    "tujuan": "string",
+    "bigIdea": "string",
+    "kegiatan": ["string"],
+    "jadwal": [{ "periode": "string", "fokus": "string" }],
+    "budgetBreakdown": [{ "item": "string", "amount": 0, "note": "string" }],
+    "picAllocation": [{ "role": "string", "tanggungJawab": "string" }],
+    "kpis": [{ "metric": "string", "target": "string", "isAssumption": true }],
+    "assumptions": ["string"]
+  }
 }`;
 }
 

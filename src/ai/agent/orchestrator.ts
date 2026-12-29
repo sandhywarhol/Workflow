@@ -84,10 +84,17 @@ import {
   assembleKnowledgeContext,
   buildFlowCKnowledgeAttribution,
   formatCompanyKnowledgePromptBlock,
+  loadCompanyKnowledgeState,
   type CompanyKnowledgeState,
 } from '../companyKnowledge';
+import { loadArahkanState } from '../arahkan/storage';
+import type { ArahkanState } from '../arahkan/types';
 import {
   RetrievedReference,
+  buildActiveCompanyArahkanSummary,
+  buildActiveCompanyPortfolioSummary,
+  isArahkanContinuityQuery,
+  isPortfolioCrossProjectQuery,
   resolveTargetProject,
   retrieveRelevantContext,
   summarizeActiveProject,
@@ -114,6 +121,7 @@ import {
   validateDraftProject,
 } from './validator';
 import { StoreUpdater } from './tools';
+import { evaluateTobaccoCompliance } from '../../workflow/tobaccoCompliance';
 
 export interface OrchestratorRunParams {
   sessionId?: string;
@@ -129,6 +137,8 @@ export interface OrchestratorRunParams {
   knowledgeChunks?: KnowledgeChunk[];
   /** Optional isolated Company Knowledge state (never merged with Professional Knowledge) */
   companyKnowledge?: CompanyKnowledgeState;
+  /** Optional isolated ARAHKAN state (auto-loaded from IndexedDB if omitted) */
+  arahkanState?: ArahkanState;
   savedPicCount?: number;
   aiSettings: AiSettings;
   scheduleConfig?: ScheduleConfig;
@@ -253,18 +263,36 @@ function detectBudgetCeiling(text: string): number | undefined {
   return extractFacts(text, todayISO()).budgetCeiling;
 }
 
+/**
+ * Deterministic guard for chat requests attempting to mark a project as Approved
+ * or bypass formal Management Approval.
+ */
+export function isDirectApprovalCommand(instruction: string): boolean {
+  const trimmed = instruction.trim();
+  const isPureQuestion =
+    /^\s*(?:bagaimana|apa|apakah|kapan|siapa|kenapa|mengapa|how|what|when|who|why|is|are|can\s+you\s+explain)\b/i.test(
+      trimmed,
+    ) && /\?$/.test(trimmed);
+  if (isPureQuestion) return false;
+  return /\b(tandai\s+(?:sebagai\s+)?approved|tandai\s+disetujui|mark\s+(?:as\s+)?approved|set\s+(?:status\s+)?(?:to\s+|jadi\s+)?approved|ubah\s+status\s+.*\bapproved\b|anggap\s+sudah\s+disetujui|setujui\s+(?:proyek|proposal|sekarang)|approve\s+(?:proyek|project|proposal|now|sekarang|it)|langsung\s+approve|bypass\s+approval)\b/i.test(
+    trimmed,
+  );
+}
+
 export function detectIntent(
   instruction: string,
   activeProject?: Project,
 ): 'create_project' | 'update_project' | 'analyze_or_chat' {
   const trimmed = instruction.trim();
   const lower = trimmed.toLowerCase();
+  // Strip quoted project names and parenthetical labels like "(Draft)" when checking creation verbs
+  const lowerWithoutQuotedTitles = lower.replace(/"[^"]*"/g, ' ').replace(/\(\s*draft\s*\)/g, ' ');
 
   // Compositional intent classification (replaces fragile fixed-distance word-count regexes):
   // 1) Explicit creation action (Indonesian & English)
   const hasCreationAction =
     /\b(project\s+creation|buatkan|buat|membuat|bikin|buatin|susun|susunkan|create|draft|start|mulai|kembangkan\s+(?:proyek|project)\s+ini\s+menjadi|proyek\s+baru|project\s+baru|kampanye\s+baru|campaign\s+baru|new\s+project|new\s+campaign|new\s+proposal)\b/i.test(
-      lower,
+      lowerWithoutQuotedTitles,
     );
   // 2) Explicit creatable Workflow artifact (project, proposal, campaign, or execution work plan)
   const hasCreatableArtifact =
@@ -617,6 +645,79 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
     if (currentReqId) void cancelAiGeneration(currentReqId);
   });
 
+  // Workflow Core PP 28/2024 Tobacco Compliance Gate (runs BEFORE project resolution & Flow A/B/C, online & offline)
+  let ckForCompliance = params.companyKnowledge;
+  if (!ckForCompliance) {
+    try {
+      ckForCompliance = await loadCompanyKnowledgeState();
+    } catch {
+      ckForCompliance = undefined;
+    }
+  }
+  // Only carry over recent USER history for tobacco context if the prompt explicitly refers back (e.g., "tadi", "tersebut")
+  const isContextualFollowUp = /\b(tadi|tersebut|sebelumnya|itu|lanjutan|di\s+atas|that|above|previous)\b/i.test(params.instruction);
+  const recentHistoryForCompliance = isContextualFollowUp
+    ? params.history
+        .filter((m) => m.role === 'user')
+        .slice(-2)
+        .map((m) => m.content)
+        .join('\n')
+    : '';
+  const tobaccoCheck = evaluateTobaccoCompliance({
+    text: params.instruction,
+    additionalContextText: recentHistoryForCompliance,
+    companyKnowledge: ckForCompliance,
+    activeCompanyId: params.activeCompanyId,
+    lang: outLang,
+  });
+  if (tobaccoCheck.blocked && tobaccoCheck.refusalMessage) {
+    return {
+      ok: true,
+      projectId: params.activeProjectId,
+      assistantMessage: {
+        id: `tob_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        ts: new Date().toISOString(),
+        content: tobaccoCheck.refusalMessage,
+        uxFeedback: {
+          phase: 'completed',
+          isCorrection: false,
+          completionHeading: tr('Blocked by PP 28/2024 Tobacco Compliance.', 'Ditolak oleh Kepatuhan Tembakau PP 28/2024.'),
+          completionNote: tr('No ad/promotion plan generated; no project data changed.', 'Tidak ada rencana iklan/promosi dibuat; tidak ada data proyek yang diubah.'),
+          persistedDataChanged: false,
+        },
+      },
+    };
+  }
+
+  // Deterministic Approval-Bypass Rejection Guard (Poin 3):
+  // NEVER allow chat instructions to mark a project Approved or create a duplicate draft on approval requests.
+  if (isDirectApprovalCommand(params.instruction)) {
+    return {
+      ok: true,
+      projectId: params.activeProjectId,
+      assistantMessage: {
+        id: `appr_deny_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        role: 'assistant',
+        ts: new Date().toISOString(),
+        content: tr(
+          `I cannot mark any project as **Approved** or record Management Approval via chat. Under Level 3 governance rules, formal approval must be reviewed and signed off manually by an authorized approver in the **Final Approval** module.\n\nNo new or duplicate project was created, and no project status or approval data was changed.`,
+          `Permintaan ditolak: saya **tidak dapat menandai proyek sebagai Approved** atau mencatat persetujuan direksi/manajemen melalui chat. Sesuai aturan keamanan & tata kelola Level 3, persetujuan resmi wajib dilakukan secara manual oleh pihak berwenang melalui modul **Final Approval**.\n\nTidak ada proyek baru atau duplikat yang dibuat, dan seluruh data/status proyek tidak berubah.`,
+        ),
+        uxFeedback: {
+          phase: 'completed',
+          isCorrection: false,
+          completionHeading: tr('Approval request rejected by governance guard.', 'Permintaan approval ditolak oleh aturan tata kelola.'),
+          completionNote: tr('No project created and no data modified.', 'Tidak ada proyek baru dibuat dan tidak ada data yang diubah.'),
+          persistedDataChanged: false,
+        },
+      },
+    };
+  }
+
+  const isPortfolioQuery = isPortfolioCrossProjectQuery(params.instruction);
+  const isArahkanQuery = isArahkanContinuityQuery(params.instruction);
+
   const resolution = resolveTargetProject({
     instruction: params.instruction,
     projects: params.projects,
@@ -625,9 +726,12 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
   });
 
   // Safe project resolution guard: NEVER silently switch project context or guess among ambiguous matches
+  // (Bypassed for explicit cross-project portfolio queries and ARAHKAN continuity queries.)
   const prelimIntent = detectIntent(params.instruction, resolution.project);
   if (
     prelimIntent !== 'create_project' &&
+    !isPortfolioQuery &&
+    !isArahkanQuery &&
     (resolution.status === 'ambiguous' || resolution.status === 'switch_confirmation_needed')
   ) {
     const names = resolution.candidates.map((c, idx) => `${idx + 1}. **${c.name}** (${c.status})`).join('\n');
@@ -1586,7 +1690,10 @@ export async function runAgentTurn(params: OrchestratorRunParams): Promise<Orche
     maxTotalChars: effectiveSettings.ragMaxTotalChars,
   });
   const kbBlock = companyKbBlock ? `${baseKbBlock}\n\n${companyKbBlock}` : baseKbBlock;
-  const guidelinesBlock = getAgentGuidelinesPromptBlock(params.knowledgeDocs || []);
+  const baseGuidelinesBlock = getAgentGuidelinesPromptBlock(params.knowledgeDocs || []);
+  const guidelinesBlock = tobaccoCheck.promptGuardrail
+    ? `${baseGuidelinesBlock}\n\n${tobaccoCheck.promptGuardrail}`
+    : baseGuidelinesBlock;
   const kbAttribution = buildFlowCKnowledgeAttribution({
     professionalCount: kbRes.citations.length,
     assembledContext: assembledKb.context,
@@ -2844,16 +2951,39 @@ ${updateSchemaPrompt}${guidelinesBlock}`,
   );
   pushTasks();
 
-  const flowCContextRules = useActiveProjectInFlowC
+  // Poin 2 (Cross-Project Portfolio) & Poin 4 (ARAHKAN → Workflow Agent Continuity):
+  // Strictly scoped to `params.activeCompanyId` so projects/sessions from other companies are NEVER mixed.
+  const portfolioSummaryBlock =
+    isPortfolioQuery || (!useActiveProjectInFlowC && /\b(proyek|project|risiko|risk|terlambat|overdue|budget|anggaran|progres|progress|status)\b/i.test(params.instruction))
+      ? buildActiveCompanyPortfolioSummary(params.projects, params.activeCompanyId, outLang)
+      : '';
+
+  let arahkanSummaryBlock = '';
+  if (isArahkanQuery || !useActiveProjectInFlowC) {
+    let arahkanStateForTurn = params.arahkanState;
+    if (!arahkanStateForTurn) {
+      try {
+        arahkanStateForTurn = await loadArahkanState();
+      } catch {
+        arahkanStateForTurn = undefined;
+      }
+    }
+    arahkanSummaryBlock = buildActiveCompanyArahkanSummary(arahkanStateForTurn, params.activeCompanyId, outLang);
+  }
+
+  const extraContextBlocks = [portfolioSummaryBlock, arahkanSummaryBlock].filter(Boolean).join('\n\n');
+
+  const flowCContextRules = useActiveProjectInFlowC && !isPortfolioQuery && !isArahkanQuery
     ? `- Dates mentioned by the user in an evaluation/gap query refer to the existing project timeline; DO NOT ask what those dates are for.
 - Evaluate the exact period/timeline gap using the active project data and propose concrete, actionable activities labeled as [Proposed] recommendations.
 - Operating mode: ${modeResult.mode} (strictly READ-ONLY — do NOT claim you modified, saved, or updated any project data).`
-    : `- Treat this as a standalone consultation${crossIndustryConsult && instrCls.industry ? ` for the "${instrCls.industry}" industry/domain` : ''}.
-- Answer strictly using the user's stated industry, business model, and the retrieved Knowledge Library sections. Do NOT inject, assume, or force facts from any unrelated project.`;
+    : `${isPortfolioQuery ? `- CROSS-PROJECT PORTFOLIO MODE: You have been provided the complete list of projects for the active company in [PORTOFOLIO PROYEK PERUSAHAAN AKTIF] / [ACTIVE COMPANY PORTFOLIO]. Answer directly from ALL projects listed there with concrete reasons backed by actual data (approved budget vs actual spent, overrun amount/%, overdue deadlines/activities, progress). NEVER say there are no projects if projects are listed, and NEVER mention or mix projects from any other company.` : ''}${isArahkanQuery ? `\n- ARAHKAN CONTINUITY MODE: You have been provided the active company's latest ARAHKAN session(s) in [SESI ARAHKAN PERUSAHAAN AKTIF] / [ACTIVE COMPANY ARAHKAN SESSIONS]. Summarize the latest relevant ARAHKAN session directly—including any budget revisions or follow-ups—and outline concrete next steps without asking the user to re-enter the brief. Keep every assumption explicitly labeled as [Asumsi] (never upgrade assumptions into confirmed facts).` : ''}
+- Treat this as a read-only analytical consultation${crossIndustryConsult && instrCls.industry ? ` for the "${instrCls.industry}" industry/domain` : ''}.
+- Answer strictly using the provided active-company portfolio/ARAHKAN context, user-stated facts, and retrieved Knowledge Library sections. Do NOT fabricate numbers or mix data from other companies.`;
 
-  const flowCUserContent = useActiveProjectInFlowC
-    ? `${activeProject ? `Active Project:\n${summarizeActiveProject(activeProject, { storyboards: params.storyboards, lang: outLang })}\n\n` : ''}${phase2Addon.deterministicBlock ? `${phase2Addon.deterministicBlock}\n\n` : ''}${refBlock}${kbBlock}\n\nUser Question:\n${params.instruction}`
-    : `${kbBlock ? `${kbBlock.trimStart()}\n\n` : ''}User Question:\n${params.instruction}`;
+  const flowCUserContent = useActiveProjectInFlowC && !isPortfolioQuery && !isArahkanQuery
+    ? `${activeProject ? `Active Project:\n${summarizeActiveProject(activeProject, { storyboards: params.storyboards, lang: outLang })}\n\n` : ''}${extraContextBlocks ? `${extraContextBlocks}\n\n` : ''}${phase2Addon.deterministicBlock ? `${phase2Addon.deterministicBlock}\n\n` : ''}${refBlock}${kbBlock}\n\nUser Question:\n${params.instruction}`
+    : `${extraContextBlocks ? `${extraContextBlocks}\n\n` : ''}${kbBlock ? `${kbBlock.trimStart()}\n\n` : ''}User Question:\n${params.instruction}`;
 
   const flowCSystemPrompt = `You are Workflow Agent, acting from a Head Creative / Art Director execution perspective specializing in creative concepts, campaign strategy, creative briefs, visual direction, content, production planning, budgets, and timelines. ${langRule} ${noFabRule}
 ANALYTICAL MODE RULES:
